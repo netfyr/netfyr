@@ -1,3 +1,4 @@
+use std::error::Error as _;
 use std::fs;
 use std::future::{Future, pending};
 use std::os::unix::fs::MetadataExt;
@@ -77,6 +78,7 @@ struct Stub {
     state: Mutex<Observation>,
     calls: Mutex<Vec<Call>>,
     query_failure: Option<BackendError>,
+    request_failure: Option<BackendError>,
     fail_first_operation: bool,
     pending_apply: bool,
 }
@@ -121,6 +123,7 @@ impl Stub {
             }),
             calls: Mutex::new(Vec::new()),
             query_failure: None,
+            request_failure: None,
             fail_first_operation: false,
             pending_apply: false,
         }
@@ -194,6 +197,7 @@ impl NetworkBackend for Stub {
             }
             let mut report = ApplyReport {
                 diagnostics: diff.diagnostics.clone(),
+                request_error: self.request_failure.clone(),
                 ..ApplyReport::default()
             };
             let mut observation = self.state.lock().unwrap();
@@ -229,6 +233,7 @@ impl NetworkBackend for Stub {
             let mut report = DryRunReport {
                 changes: diff.changes.clone(),
                 diagnostics: diff.diagnostics.clone(),
+                request_error: self.request_failure.clone(),
                 ..DryRunReport::default()
             };
             for (index, operation) in diff.operations.iter().enumerate() {
@@ -322,9 +327,10 @@ fn preview_aliases_validate_the_apply_sequence_without_writing() {
     assert!(repeated.is_success());
     assert!(repeated.plan.diff().operations.is_empty());
     assert!(repeated.execution.succeeded.is_empty());
-    let calls = stub.take_calls();
-    assert_eq!(calls.first(), Some(&Call::Query(Match::default())));
-    assert!(calls[1..].is_empty() || calls[1..] == [Call::Apply(Vec::new())]);
+    assert_eq!(
+        stub.take_calls(),
+        [Call::Query(Match::default()), Call::Apply(Vec::new())]
+    );
 }
 
 #[test]
@@ -338,6 +344,20 @@ fn empty_policy_tiers_succeed_and_new_policies_are_loaded_on_the_next_call() {
     let preview = ready(engine.preview(&options)).unwrap();
     assert!(preview.is_success());
     assert!(preview.plan.diff().operations.is_empty());
+    let ApplyOutcome::Applied(applied) = ready(engine.apply(&options)).unwrap() else {
+        panic!("apply returned a preview report");
+    };
+    assert!(applied.plan.diff().operations.is_empty());
+    assert!(applied.execution.succeeded.is_empty());
+    assert_eq!(
+        stub.take_calls(),
+        [
+            Call::Query(Match::default()),
+            Call::DryRun(Vec::new()),
+            Call::Query(Match::default()),
+            Call::Apply(Vec::new()),
+        ]
+    );
 
     policies.write("link.yaml", "match: { name: eth0 }\nmtu: 9000\n");
     let updated = ready(engine.preview(&options)).unwrap();
@@ -366,8 +386,10 @@ fn resolve_applies_the_winner_and_reject_reports_conflicts_without_applying() {
     let mut options = policies.options();
     options.merge.conflict_policy = ConflictPolicy::Reject;
 
-    let Err(EngineError::Reconciliation(ReconcileError::ValueConflicts(conflicts))) =
-        ready(engine.apply(&options))
+    let Err(EngineError::Reconciliation {
+        source: ReconcileError::ValueConflicts(conflicts),
+        ..
+    }) = ready(engine.apply(&options))
     else {
         panic!("reject mode did not return structured conflicts");
     };
@@ -389,6 +411,29 @@ fn resolve_applies_the_winner_and_reject_reports_conflicts_without_applying() {
     assert!(matches!(applied.plan.diagnostics.as_slice(), [
         Diagnostic::ValueConflict(first), Diagnostic::ValueConflict(second), Diagnostic::UnmatchedPolicy(unmatched)
     ] if first == &conflicts[0] && second == &conflicts[1] && unmatched.policy == "absent"));
+}
+
+#[test]
+fn reversing_tiers_does_not_change_distinct_policy_keys_or_conflict_winners() {
+    let first = Policies::new();
+    let second = Policies::new();
+    first.write("b.yaml", "match: { name: eth0 }\nmtu: 9000\n");
+    second.write("a.yaml", "match: { name: eth0 }\nmtu: 1400\n");
+    let stub = Stub::new();
+    let engine = Engine::new(&stub);
+    let mut options = first.options();
+    options.policy_roots.push(second.0.clone());
+
+    let original = ready(engine.preview(&options)).unwrap();
+    options.policy_roots.reverse();
+    let reversed = ready(engine.preview(&options)).unwrap();
+    assert_eq!(original.plan, reversed.plan);
+    assert!(
+        matches!(original.plan.diagnostics.as_slice(), [Diagnostic::ValueConflict(conflict)]
+        if conflict.winner.source == "a" && conflict.winner.value == Value::U64(1400))
+    );
+    assert_eq!(original.render_text(), reversed.render_text());
+    assert_eq!(original.render_json(), reversed.render_json());
 }
 
 #[test]
@@ -414,22 +459,32 @@ fn load_production_and_dynamic_policy_errors_precede_backend_query() {
         assert!(matches!(error.source, PolicyError::Validation(_)));
     }
 
-    policies.write("network.yaml", "match: { name: eth0 }\n");
+    let carrier_warning = Warning {
+        key: "carrier".into(),
+        known_read_only: true,
+    };
+    policies.write("network.yaml", "name: eth0\ncarrier: true\n");
+    let error = ready(engine.apply(&options)).unwrap_err();
     assert!(
-        matches!(ready(engine.apply(&options)), Err(EngineError::PolicyProduction { policy, source: PolicyError::EmptyPolicy }) if policy == "network")
+        matches!(&error, EngineError::PolicyProduction { policy, source: PolicyError::EmptyPolicy, .. } if policy == "network")
     );
+    assert_eq!(error.warnings(), std::slice::from_ref(&carrier_warning));
+    assert!(error.observation().is_none());
 
     policies.write(
         "network.yaml",
         "match: { name: eth0 }\nmtu: 9000\nipv4: { dhcp4: {} }\n",
     );
+    policies.write("other.yaml", "name: eth0\ncarrier: true\nmtu: 1400\n");
     for error in [
         ready(engine.apply(&options)).unwrap_err(),
         ready(engine.preview(&options)).unwrap_err(),
     ] {
-        assert!(matches!(error, EngineError::DynamicProvider {
-            policy, provider: DynamicProvider::Declaration { kind, location },
+        assert!(matches!(&error, EngineError::DynamicProvider {
+            policy, provider: DynamicProvider::Declaration { kind, location }, ..
         } if policy == "network" && kind == "dhcp4" && location == "ipv4.dhcp4"));
+        assert_eq!(error.warnings(), std::slice::from_ref(&carrier_warning));
+        assert!(error.observation().is_none());
     }
     assert!(stub.take_calls().is_empty());
 }
@@ -547,7 +602,7 @@ fn query_returns_yaml_and_observation_from_one_backend_call() {
 
     let missing = selector("absent");
     assert!(
-        matches!(ready(engine.query(&missing)), Err(EngineError::BackendQuery { selector, source }) if *selector == missing && source.kind == BackendErrorKind::NotFound)
+        matches!(ready(engine.query(&missing)), Err(EngineError::BackendQuery { selector, source, .. }) if *selector == missing && source.kind == BackendErrorKind::NotFound)
     );
     let broad = Match {
         driver: Some("absent".into()),
@@ -605,21 +660,109 @@ fn incomplete_observation_is_kept_separate_from_yaml_and_execution() {
 }
 
 #[test]
+fn unsafe_address_plan_preserves_observation_diagnostics_and_warnings() {
+    let policies = Policies::new();
+    policies.write(
+        "network.yaml",
+        "name: eth0\ncarrier: true\nipv4: { addresses: [{ ip: 192.0.2.12/24 }] }\n",
+    );
+    let mut stub = Stub::new();
+    let observation = stub.state.get_mut().unwrap();
+    let device = &mut observation.devices[0];
+    device.addresses_complete = false;
+    observation
+        .diagnostics
+        .push(netfyr_state::plan::Diagnostic {
+            target: Some(device.identity.clone()),
+            field: Some("ipv4.addresses".into()),
+            message: "address peers differ".into(),
+        });
+    let engine = Engine::new(&stub);
+    let options = policies.options();
+
+    for error in [
+        ready(engine.apply(&options)).unwrap_err(),
+        ready(engine.preview(&options)).unwrap_err(),
+    ] {
+        assert!(matches!(
+            &error,
+            EngineError::Reconciliation {
+                source: ReconcileError::IncompleteAddressInventory { .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            error
+                .source()
+                .and_then(|source| source.downcast_ref::<ReconcileError>()),
+            Some(ReconcileError::IncompleteAddressInventory { .. })
+        ));
+        let observation = error.observation().unwrap();
+        assert!(!observation.devices[0].addresses_complete);
+        assert_eq!(observation.diagnostics[0].message, "address peers differ");
+        assert_eq!(
+            error.warnings(),
+            [Warning {
+                key: "carrier".into(),
+                known_read_only: true
+            }]
+        );
+    }
+    assert_eq!(
+        stub.take_calls(),
+        [Call::Query(Match::default()), Call::Query(Match::default())]
+    );
+}
+
+#[test]
+fn invalid_provider_only_domain_fails_before_backend_query() {
+    let policies = Policies::new();
+    policies.write(
+        "network.yaml",
+        "match: { name: eth0 }\nmtu: 9000\nipv6: {}\n",
+    );
+    let stub = Stub::new();
+    let engine = Engine::new(&stub);
+    let options = policies.options();
+    for error in [
+        ready(engine.apply(&options)).unwrap_err(),
+        ready(engine.preview(&options)).unwrap_err(),
+    ] {
+        assert!(matches!(&error, EngineError::PolicyLoad(error)
+            if error.tier == policies.0 && error.path == policies.0.join("network.yaml")
+                && matches!(error.source, PolicyError::Validation(_))));
+        assert!(error.observation().is_none());
+    }
+    assert!(stub.take_calls().is_empty());
+}
+
+#[test]
 fn query_failure_and_namespace_mismatch_prevent_execution() {
     let policies = Policies::new();
-    let options = policies.options();
+    policies.write("network.yaml", "name: eth0\ncarrier: true\nmtu: 9000\n");
+    let mut options = policies.options();
     let source = BackendError::new(BackendErrorKind::QueryFailed, "inventory unavailable");
     let mut stub = Stub {
         query_failure: Some(source.clone()),
         ..Stub::new()
     };
     let engine = Engine::new(&stub);
-    assert!(
-        matches!(ready(engine.apply(&options)), Err(EngineError::BackendQuery { selector, source: error }) if selector.is_empty() && error == source)
-    );
-    assert!(
-        matches!(ready(engine.preview(&options)), Err(EngineError::BackendQuery { selector, source: error }) if selector.is_empty() && error == source)
-    );
+    for error in [
+        ready(engine.apply(&options)).unwrap_err(),
+        ready(engine.preview(&options)).unwrap_err(),
+    ] {
+        assert!(
+            matches!(&error, EngineError::BackendQuery { selector, source: error, .. } if selector.is_empty() && error == &source)
+        );
+        assert_eq!(
+            error.warnings(),
+            [Warning {
+                key: "carrier".into(),
+                known_read_only: true
+            }]
+        );
+        assert!(error.observation().is_none());
+    }
     assert_eq!(
         stub.take_calls(),
         [Call::Query(Match::default()), Call::Query(Match::default())]
@@ -628,9 +771,19 @@ fn query_failure_and_namespace_mismatch_prevent_execution() {
     let current = stub.namespace;
     stub.namespace.inode ^= 1;
     let engine = Engine::new(&stub);
-    assert!(
-        matches!(ready(engine.query(&Match::default())), Err(EngineError::NamespaceMismatch { current: actual, backend }) if actual == current && backend == stub.namespace)
-    );
+    let normal_apply = ready(engine.apply(&options)).unwrap_err();
+    options.dry_run = true;
+    for error in [
+        ready(engine.query(&Match::default())).unwrap_err(),
+        normal_apply,
+        ready(engine.apply(&options)).unwrap_err(),
+        ready(engine.preview(&options)).unwrap_err(),
+    ] {
+        assert!(
+            matches!(error, EngineError::NamespaceMismatch { current: actual, backend, .. }
+            if actual == current && backend == stub.namespace)
+        );
+    }
     assert!(stub.take_calls().is_empty());
 }
 
@@ -687,6 +840,37 @@ fn backend_validation_and_partial_completion_keep_typed_operation_errors() {
     assert_eq!(json["outcomes"][0]["error"]["errno"], 1);
     assert_eq!(json["outcomes"][0]["error"]["extack"], "test extack");
     assert!(applied.render_text().contains("test extack"));
+}
+
+#[test]
+fn empty_plans_preserve_backend_request_failure_as_the_error_source() {
+    let source = BackendError::new(BackendErrorKind::Internal, "worker stopped");
+    let stub = Stub {
+        request_failure: Some(source.clone()),
+        ..Stub::new()
+    };
+    let engine = Engine::new(&stub);
+    let options = OperationOptions {
+        policy_roots: Vec::new(),
+        ..OperationOptions::default()
+    };
+
+    let apply_error = ready(engine.apply(&options)).unwrap_err();
+    let preview_error = ready(engine.preview(&options)).unwrap_err();
+    assert!(
+        matches!(&apply_error, EngineError::BackendApply(report) if report.execution.failed.is_empty())
+    );
+    assert!(
+        matches!(&preview_error, EngineError::BackendDryRun(report) if report.execution.failed.is_empty())
+    );
+    for error in [apply_error, preview_error] {
+        assert_eq!(
+            error
+                .source()
+                .and_then(|error| error.downcast_ref::<BackendError>()),
+            Some(&source)
+        );
+    }
 }
 
 #[test]
