@@ -46,11 +46,13 @@ pub trait NetworkBackend: Send + Sync {
         Box::pin(async move { self.query(&Match::default()).await })
     }
 
-    /// Execute the plan in order and report every operation. Dropping the
-    /// future stops before the next write; a write already submitted can still
-    /// complete without being reported.
+    /// Execute the plan in order and report the outcomes. If the worker's
+    /// reply is lost, the report carries a request error rather than guessing
+    /// which operations took effect. Dropping the future stops before the next
+    /// write; a write already submitted can still complete without being reported.
     fn apply<'a>(&'a self, diff: &'a StateDiff) -> BackendFuture<'a, ApplyReport>;
 
-    /// Validate against projected state without writing.
+    /// Validate against projected state without writing. Request errors are
+    /// reported even when there are no operations to validate.
     fn dry_run<'a>(&'a self, diff: &'a StateDiff) -> BackendFuture<'a, DryRunReport>;
 }

@@ -10,8 +10,8 @@ pub enum BackendErrorKind {
     QueryFailed,
     /// The kernel rejected the write.
     ApplyFailed,
-    /// The write was sent but its result could not be confirmed; it may have
-    /// taken effect. Query before retrying or compensating.
+    /// A write or apply request was sent but its outcome could not be confirmed.
+    /// Query before retrying or compensating.
     OutcomeUnknown,
     NotFound,
     PermissionDenied,
@@ -131,15 +131,19 @@ pub struct ApplyReport {
     pub skipped: Vec<SkippedOperation>,
     /// Observation issues and kernel side effects.
     pub diagnostics: Vec<Diagnostic>,
+    /// A failure to submit the request or receive its report, regardless of
+    /// the number of operations. An unknown outcome has no confirmed entries.
+    pub request_error: Option<BackendError>,
 }
 
 impl ApplyReport {
-    /// True when nothing failed or was blocked by a failed dependency.
+    /// True when the request succeeded and no operation failed or was blocked.
     pub fn is_success(&self) -> bool {
-        no_failures(
-            &self.failed,
-            self.skipped.iter().map(|entry| Some(&entry.reason)),
-        )
+        self.request_error.is_none()
+            && no_failures(
+                &self.failed,
+                self.skipped.iter().map(|entry| Some(&entry.reason)),
+            )
     }
 }
 
@@ -164,18 +168,21 @@ pub struct DryRunReport {
     pub operations: Vec<PlannedOperation>,
     pub diagnostics: Vec<Diagnostic>,
     pub failed: Vec<FailedOperation>,
+    /// A failure to submit the validation request or receive its report.
+    pub request_error: Option<BackendError>,
 }
 
 impl DryRunReport {
-    /// True when nothing would fail or be blocked by a failed dependency.
+    /// True when validation completed and no operation would fail or be blocked.
     pub fn is_success(&self) -> bool {
-        no_failures(
-            &self.failed,
-            self.operations.iter().map(|entry| match &entry.status {
-                PlannedStatus::Skip(reason) => Some(reason),
-                _ => None,
-            }),
-        )
+        self.request_error.is_none()
+            && no_failures(
+                &self.failed,
+                self.operations.iter().map(|entry| match &entry.status {
+                    PlannedStatus::Skip(reason) => Some(reason),
+                    _ => None,
+                }),
+            )
     }
 }
 

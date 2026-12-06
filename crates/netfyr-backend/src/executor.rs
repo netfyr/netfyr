@@ -59,6 +59,7 @@ impl Io for LinuxTransport {
 pub(crate) fn failed_report(diff: &StateDiff, failure: BackendError) -> ApplyReport {
     let mut report = ApplyReport {
         diagnostics: diff.diagnostics.clone(),
+        request_error: Some(failure.clone()),
         ..ApplyReport::default()
     };
     for (index, op) in diff.operations.iter().enumerate() {
@@ -103,6 +104,7 @@ pub(crate) fn preview_report(diff: &StateDiff, report: ApplyReport) -> DryRunRep
         operations,
         failed: report.failed,
         diagnostics: report.diagnostics,
+        request_error: report.request_error,
     }
 }
 

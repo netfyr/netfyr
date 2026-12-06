@@ -1379,8 +1379,13 @@ fn an_unreachable_worker_fails_roots_and_blocks_dependents() {
             op(&target, OperationKind::SetEnabled(false), &[0]),
         ])
     };
-    let failure = BackendError::new(BackendErrorKind::OutcomeUnknown, "worker stopped");
+    let failure = BackendError::new(
+        BackendErrorKind::Internal,
+        "worker did not accept the request",
+    );
     let report = failed_report(&diff, failure.clone());
+    assert_eq!(report.request_error.as_ref(), Some(&failure));
+    assert!(!report.is_success());
     assert_eq!(failed_indices(&report.failed), [0]);
     assert_eq!(report.failed[0].error, failure);
     assert_eq!(
@@ -1391,6 +1396,8 @@ fn an_unreachable_worker_fails_roots_and_blocks_dependents() {
     );
     assert_eq!(report.diagnostics, diff.diagnostics);
     let dry = preview_report(&diff, report);
+    assert_eq!(dry.request_error, Some(failure));
+    assert!(!dry.is_success());
     assert_eq!(
         statuses(&dry),
         [

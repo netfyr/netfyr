@@ -94,6 +94,7 @@ fn apply_reports_each_outcome_with_original_context_and_diagnostics() {
     });
     let report = Applied {
         execution: ApplyReport {
+            request_error: None,
             failed: vec![failure(OperationContext::new(0, &operations[0]))],
             skipped: vec![SkippedOperation {
                 context: OperationContext::new(1, &operations[1]),
@@ -189,6 +190,7 @@ fn preview_keeps_plan_order_and_surfaces_validation_errors() {
     let plan = plan();
     let operations = &plan.diff().operations;
     let execution = DryRunReport {
+        request_error: None,
         changes: plan.diff().changes.clone(),
         operations: operations
             .iter()
