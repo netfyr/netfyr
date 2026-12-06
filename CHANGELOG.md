@@ -14,6 +14,10 @@ they name carry that history.
 - License netfyr under Apache-2.0; earlier MIT grants remain available under
   their original terms (meta/000-project-setup).
 
+- Add `netfyr-engine`, a Rust API for querying the current network namespace and
+  previewing or applying static policies, with text and JSON execution reports.
+  Apply does not arm a checkpoint or provide rollback (core/008-engine).
+
 - Query namespace-bound interface state and execute explicit Ethernet/veth MTU,
   administrative-state, and IPv4 operations with dry-run validation and
   per-operation failure reports (core/004-network-backend).

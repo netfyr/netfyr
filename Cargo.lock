@@ -263,6 +263,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "netfyr-engine"
+version = "0.1.0"
+dependencies = [
+ "netfyr-backend",
+ "netfyr-policy",
+ "netfyr-reconcile",
+ "netfyr-state",
+ "serde_json",
+]
+
+[[package]]
 name = "netfyr-policy"
 version = "0.1.0"
 dependencies = [

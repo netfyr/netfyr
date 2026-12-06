@@ -1,0 +1,16 @@
+[package]
+name = "netfyr-engine"
+description = "One-shot operations over netfyr policy and observed network state"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+netfyr-backend = { version = "0.1.0", path = "../netfyr-backend" }
+netfyr-policy = { version = "0.1.0", path = "../netfyr-policy" }
+netfyr-reconcile = { version = "0.1.0", path = "../netfyr-reconcile" }
+netfyr-state = { version = "0.1.0", path = "../netfyr-state" }
+# serde_json: structured, correctly escaped report rendering.
+serde_json = "1"
