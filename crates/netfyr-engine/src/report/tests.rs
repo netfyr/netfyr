@@ -130,7 +130,9 @@ fn apply_reports_each_outcome_with_original_context_and_diagnostics() {
     let rendered = report.render_json();
     assert_eq!(rendered, report.render_json());
     assert_eq!(rendered["schema_version"], 1);
+    assert_eq!(rendered["operation"], "apply");
     assert_eq!(rendered["success"], false);
+    assert_eq!(rendered["request_error"], Json::Null);
     assert_eq!(rendered["outcomes"][0]["status"], "failed");
     assert_eq!(rendered["outcomes"][0]["context"]["index"], 0);
     assert_eq!(rendered["outcomes"][0]["context"]["target"]["name"], "a");
@@ -177,8 +179,15 @@ fn apply_reports_each_outcome_with_original_context_and_diagnostics() {
     assert!(text.contains("errno 1"));
     assert!(text.contains("Netlink error detail"));
     assert!(text.contains("dependency-failed"));
-    assert!(text.contains("value conflict on a"));
-    assert!(text.contains("matched no interfaces"));
+    let (global, grouped) = text
+        .split_once("Outcomes and diagnostics by device\n")
+        .unwrap();
+    let (device_a, device_b) = grouped.split_once("\nb (ethernet").unwrap();
+    assert!(device_a.contains("\n  Reconciliation diagnostic: value conflict on a"));
+    assert_eq!(text.matches("value conflict on a").count(), 1);
+    assert!(global.contains("Reconciliation diagnostic: policy absent"));
+    assert!(global.contains("matched no interfaces"));
+    assert!(!device_b.contains("value conflict on a"));
     assert!(text.contains("\n  Backend diagnostic (mtu): link write detail\n"));
     assert!(text.contains("\n  Query diagnostic (ethernet): driver enrichment unavailable\n"));
     assert!(text.contains("\nQuery diagnostic: global query detail\n"));
@@ -216,6 +225,7 @@ fn preview_keeps_plan_order_and_surfaces_validation_errors() {
     };
     assert!(!report.is_success());
     let rendered = report.render_json();
+    assert_eq!(rendered["operation"], "preview");
     assert_eq!(rendered["operations"], expected_plan["operations"]);
     assert_eq!(rendered["changes"], expected_plan["changes"]);
     assert_eq!(rendered["outcomes"][0]["status"], "would-write");
@@ -223,4 +233,54 @@ fn preview_keeps_plan_order_and_surfaces_validation_errors() {
     assert_eq!(rendered["outcomes"][1]["error"]["errno"], 1);
     assert!(report.render_text().starts_with("Preview failed\n"));
     assert!(report.render_text().contains("Netlink error detail"));
+}
+
+#[test]
+fn request_failures_render_without_fabricating_operation_outcomes() {
+    let mut unknown =
+        BackendError::new(BackendErrorKind::OutcomeUnknown, "write result unavailable");
+    unknown.errno = Some(32);
+    let stopped = BackendError::new(BackendErrorKind::Internal, "validation worker stopped");
+
+    for plan in [ReconcilePlan::default(), plan()] {
+        let apply = Applied {
+            execution: ApplyReport {
+                request_error: Some(unknown.clone()),
+                ..ApplyReport::default()
+            },
+            plan: plan.clone(),
+            observation: Observation::default(),
+            warnings: Vec::new(),
+        };
+        let preview = Preview {
+            execution: DryRunReport {
+                request_error: Some(stopped.clone()),
+                ..DryRunReport::default()
+            },
+            plan,
+            observation: Observation::default(),
+            warnings: Vec::new(),
+        };
+
+        assert!(!apply.is_success());
+        let rendered = apply.render_json();
+        assert_eq!(rendered["operation"], "apply");
+        assert_eq!(rendered["success"], false);
+        assert_eq!(rendered["outcomes"], json!([]));
+        assert_eq!(rendered["request_error"]["kind"], "OutcomeUnknown");
+        assert_eq!(rendered["request_error"]["errno"], 32);
+        assert!(apply.render_text().starts_with(
+            "Apply failed\nBackend request error: OutcomeUnknown: write result unavailable (errno 32)\n"
+        ));
+
+        assert!(!preview.is_success());
+        let rendered = preview.render_json();
+        assert_eq!(rendered["operation"], "preview");
+        assert_eq!(rendered["success"], false);
+        assert_eq!(rendered["outcomes"], json!([]));
+        assert_eq!(rendered["request_error"]["kind"], "Internal");
+        assert!(preview.render_text().starts_with(
+            "Preview failed\nBackend request error: Internal: validation worker stopped\n"
+        ));
+    }
 }

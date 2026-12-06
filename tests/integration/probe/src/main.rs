@@ -363,6 +363,7 @@ async fn request(
             let report = backend.apply(&diff).await;
             Ok(json!({
                 "success": report.is_success(),
+                "request_error": report.request_error.as_ref().map(error_json),
                 "succeeded": report.succeeded.iter().map(context_json).collect::<Vec<_>>(),
                 "failed": report.failed.iter().map(failed_json).collect::<Vec<_>>(),
                 "skipped": report.skipped.iter().map(|entry| json!({
@@ -376,6 +377,7 @@ async fn request(
             let report = backend.dry_run(&diff).await;
             Ok(json!({
                 "success": report.is_success(),
+                "request_error": report.request_error.as_ref().map(error_json),
                 "operations": report.operations.iter().map(|entry| json!({
                     "context": context_json(&entry.context),
                     "skip": match &entry.status {

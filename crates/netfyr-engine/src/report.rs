@@ -5,7 +5,7 @@ use netfyr_backend::{
     ApplyReport, BackendError, BackendErrorKind, DryRunReport, OperationContext, PlannedStatus,
     SkipReason,
 };
-use netfyr_reconcile::ReconcilePlan;
+use netfyr_reconcile::{Diagnostic as ReconcileDiagnostic, ReconcilePlan};
 use netfyr_state::Warning;
 use netfyr_state::plan::{Diagnostic, InterfaceId, Observation};
 use serde_json::{Value as Json, json};
@@ -21,7 +21,7 @@ pub struct Applied {
 }
 
 impl Applied {
-    /// Whether no operation failed or was blocked by a failed dependency.
+    /// Whether the request and its operations succeeded without blocking.
     pub fn is_success(&self) -> bool {
         self.execution.is_success()
     }
@@ -55,15 +55,17 @@ impl Applied {
                     .map(|entry| (&entry.context, Outcome::Skipped(&entry.reason))),
             )
             .collect();
-        Report::new(
-            "Apply",
-            self.is_success(),
-            &self.plan,
+        Report {
+            title: "Apply",
+            success: self.is_success(),
+            plan: &self.plan,
+            request_error: self.execution.request_error.as_ref(),
             outcomes,
-            &self.execution.diagnostics,
-            &self.observation.diagnostics,
-            &self.warnings,
-        )
+            backend_diagnostics: &self.execution.diagnostics,
+            query_diagnostics: &self.observation.diagnostics,
+            warnings: &self.warnings,
+        }
+        .normalized()
     }
 }
 
@@ -78,7 +80,7 @@ pub struct Preview {
 }
 
 impl Preview {
-    /// Whether no operation failed validation or would be blocked.
+    /// Whether the request and its operations passed validation without blocking.
     pub fn is_success(&self) -> bool {
         self.execution.is_success()
     }
@@ -115,15 +117,17 @@ impl Preview {
                 (&entry.context, outcome)
             })
             .collect();
-        Report::new(
-            "Preview",
-            self.is_success(),
-            &self.plan,
+        Report {
+            title: "Preview",
+            success: self.is_success(),
+            plan: &self.plan,
+            request_error: self.execution.request_error.as_ref(),
             outcomes,
-            &self.execution.diagnostics,
-            &self.observation.diagnostics,
-            &self.warnings,
-        )
+            backend_diagnostics: &self.execution.diagnostics,
+            query_diagnostics: &self.observation.diagnostics,
+            warnings: &self.warnings,
+        }
+        .normalized()
     }
 }
 
@@ -150,36 +154,22 @@ struct Report<'a> {
     title: &'static str,
     success: bool,
     plan: &'a ReconcilePlan,
+    request_error: Option<&'a BackendError>,
     outcomes: Vec<(&'a OperationContext, Outcome<'a>)>,
     backend_diagnostics: &'a [Diagnostic],
     query_diagnostics: &'a [Diagnostic],
     warnings: &'a [Warning],
 }
 
-impl<'a> Report<'a> {
-    fn new(
-        title: &'static str,
-        success: bool,
-        plan: &'a ReconcilePlan,
-        mut outcomes: Vec<(&'a OperationContext, Outcome<'a>)>,
-        backend_diagnostics: &'a [Diagnostic],
-        query_diagnostics: &'a [Diagnostic],
-        warnings: &'a [Warning],
-    ) -> Self {
-        outcomes.sort_by_key(|(context, _)| context.index);
+impl Report<'_> {
+    fn normalized(mut self) -> Self {
+        self.outcomes.sort_by_key(|(context, _)| context.index);
         // The backend copies these plan diagnostics before adding its own.
-        let backend_diagnostics = backend_diagnostics
-            .strip_prefix(plan.diff().diagnostics.as_slice())
-            .unwrap_or(backend_diagnostics);
-        Self {
-            title,
-            success,
-            plan,
-            outcomes,
-            backend_diagnostics,
-            query_diagnostics,
-            warnings,
-        }
+        self.backend_diagnostics = self
+            .backend_diagnostics
+            .strip_prefix(self.plan.diff().diagnostics.as_slice())
+            .unwrap_or(self.backend_diagnostics);
+        self
     }
 
     fn render_text(&self) -> String {
@@ -189,7 +179,10 @@ impl<'a> Report<'a> {
             (false, _) => "failed",
         };
         let mut text = format!("{} {status}\n", self.title);
-        let plan = netfyr_reconcile::render_text(self.plan);
+        if let Some(error) = self.request_error {
+            let _ = writeln!(text, "Backend request error: {error}");
+        }
+        let plan = netfyr_reconcile::render_changes_text(self.plan);
         if !plan.is_empty() {
             text.push_str("Plan by field (operation numbers show execution order)\n");
             text.push_str(&plan);
@@ -202,6 +195,18 @@ impl<'a> Report<'a> {
                 .or_insert_with(|| DeviceReport::new(&context.target))
                 .outcomes
                 .push((*context, *outcome));
+        }
+        for diagnostic in &self.plan.diagnostics {
+            match diagnostic {
+                ReconcileDiagnostic::ValueConflict(conflict) => devices
+                    .entry(device_key(&conflict.target))
+                    .or_insert_with(|| DeviceReport::new(&conflict.target))
+                    .reconcile_diagnostics
+                    .push(diagnostic),
+                ReconcileDiagnostic::UnmatchedPolicy(_) => {
+                    append_reconcile_diagnostic(&mut text, "", diagnostic);
+                }
+            }
         }
         for (source, diagnostics) in [
             ("Query", self.query_diagnostics),
@@ -262,6 +267,9 @@ impl<'a> Report<'a> {
                 }
                 text.push('\n');
             }
+            for diagnostic in device.reconcile_diagnostics {
+                append_reconcile_diagnostic(&mut text, "  ", diagnostic);
+            }
             for (source, diagnostic) in device.diagnostics {
                 append_diagnostic(&mut text, "  ", source, diagnostic);
             }
@@ -276,7 +284,9 @@ impl<'a> Report<'a> {
         let plan = netfyr_reconcile::render_json(self.plan);
         json!({
             "schema_version": 1,
+            "operation": self.title.to_ascii_lowercase(),
             "success": self.success,
+            "request_error": self.request_error.map(error_json),
             "changes": plan["changes"],
             "operations": plan["operations"],
             "diagnostics": plan["diagnostics"],
@@ -305,6 +315,7 @@ impl<'a> Report<'a> {
 struct DeviceReport<'a> {
     target: &'a InterfaceId,
     outcomes: Vec<(&'a OperationContext, Outcome<'a>)>,
+    reconcile_diagnostics: Vec<&'a ReconcileDiagnostic>,
     diagnostics: Vec<(&'static str, &'a Diagnostic)>,
 }
 
@@ -313,9 +324,18 @@ impl<'a> DeviceReport<'a> {
         Self {
             target,
             outcomes: Vec::new(),
+            reconcile_diagnostics: Vec::new(),
             diagnostics: Vec::new(),
         }
     }
+}
+
+fn append_reconcile_diagnostic(text: &mut String, indent: &str, diagnostic: &ReconcileDiagnostic) {
+    let _ = writeln!(
+        text,
+        "{indent}Reconciliation diagnostic: {}",
+        netfyr_reconcile::diagnostic_text(diagnostic)
+    );
 }
 
 fn device_key(target: &InterfaceId) -> (&str, u64, u64, u32, u64) {

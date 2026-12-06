@@ -389,11 +389,9 @@ pub struct PolicyLoadError {
     pub tier: PathBuf,
     /// The policy file, directory, or tier root involved in the failure.
     pub path: PathBuf,
-    /// The original policy error.
     pub source: PolicyError,
     /// The originating I/O error kind, if loading failed before parsing.
     pub io_kind: Option<io::ErrorKind>,
-    /// The originating OS error number, when available.
     pub raw_os_error: Option<i32>,
 }
 

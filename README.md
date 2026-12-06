@@ -21,8 +21,13 @@ validates the same plan without writes, and `diff` and `plan` are aliases.
 `query` returns observed state and its YAML representation from a single query.
 Callers can choose policy roots and conflict handling, and render apply and preview
 reports as text or versioned JSON.
-If execution or dry-run validation fails, the error carries the full report,
-including any operations that already succeeded or were skipped.
+Execution and dry-run errors carry the full available report, including any
+confirmed operation outcomes. If a submitted apply has an unknown outcome,
+query the current state before retrying.
+
+When using query YAML as policy, select the interfaces you intend to manage.
+For example, an unfiltered query can include loopback with MTU `65536`, above
+the policy schema limit of `65535`. Omit that interface from the policy input.
 
 The engine is a Rust library. It does not provide a CLI, run dynamic providers,
 or arm a checkpoint or rollback for apply.

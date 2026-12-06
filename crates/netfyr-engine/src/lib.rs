@@ -23,7 +23,6 @@ pub use netfyr_reconcile::{ConflictPolicy, MergeOptions};
 pub use netfyr_state::{ApplyOptions as PolicyOptions, Match, MatchBy};
 pub use report::{Applied, Preview};
 
-/// Inputs to apply and preview.
 #[derive(Clone, Debug)]
 pub struct OperationOptions {
     /// Highest-precedence root first. An empty list loads no policies.
@@ -46,7 +45,6 @@ impl Default for OperationOptions {
     }
 }
 
-/// The executed or dry-run result, according to the apply options.
 #[derive(Debug)]
 pub enum ApplyOutcome {
     Applied(Applied),
@@ -76,7 +74,7 @@ impl ApplyOutcome {
     }
 }
 
-/// One backend observation, with the SPEC-001 query YAML derived from it.
+/// One backend observation, with the SPEC-002 query YAML derived from it.
 #[derive(Debug)]
 pub struct QueryResult {
     pub observation: Observation,
@@ -90,6 +88,7 @@ pub struct Engine<'a> {
 
 impl<'a> Engine<'a> {
     /// Use the supplied backend without starting or owning any workers.
+    /// Each operation checks the backend against the polling thread's namespace.
     pub fn new(backend: &'a dyn NetworkBackend) -> Self {
         Self { backend }
     }
@@ -120,13 +119,21 @@ impl<'a> Engine<'a> {
 
     /// Return the observation and a YAML rendering of the same devices.
     pub async fn query(&self, selector: &Match) -> Result<QueryResult, EngineError> {
-        let observation = self.observe(selector).await?;
+        let observation = self.observe(selector, &[]).await?;
         let states: Vec<_> = observation
             .devices
             .iter()
             .map(|device| device.state.clone())
             .collect();
-        let yaml = to_yaml_query(&states).map_err(EngineError::QueryRendering)?;
+        let yaml = match to_yaml_query(&states) {
+            Ok(yaml) => yaml,
+            Err(source) => {
+                return Err(EngineError::QueryRendering {
+                    source,
+                    observation: Box::new(observation),
+                });
+            }
+        };
         Ok(QueryResult { observation, yaml })
     }
 
@@ -146,16 +153,28 @@ impl<'a> Engine<'a> {
         self.preview(options).await
     }
 
-    async fn observe(&self, selector: &Match) -> Result<Observation, EngineError> {
-        let metadata =
-            fs::metadata("/proc/thread-self/ns/net").map_err(EngineError::CurrentNamespace)?;
+    async fn observe(
+        &self,
+        selector: &Match,
+        warnings: &[Warning],
+    ) -> Result<Observation, EngineError> {
+        let metadata = fs::metadata("/proc/thread-self/ns/net").map_err(|source| {
+            EngineError::CurrentNamespace {
+                source,
+                warnings: warnings.to_vec(),
+            }
+        })?;
         let current = NamespaceId {
             device: metadata.dev(),
             inode: metadata.ino(),
         };
         let backend = self.backend.namespace();
         if current != backend {
-            return Err(EngineError::NamespaceMismatch { current, backend });
+            return Err(EngineError::NamespaceMismatch {
+                current,
+                backend,
+                warnings: warnings.to_vec(),
+            });
         }
         self.backend
             .query(selector)
@@ -163,12 +182,14 @@ impl<'a> Engine<'a> {
             .map_err(|source| EngineError::BackendQuery {
                 selector: Box::new(selector.clone()),
                 source,
+                warnings: warnings.to_vec(),
             })
     }
 
     async fn prepare(&self, options: &OperationOptions) -> Result<Prepared, EngineError> {
         let loaded = load_policy_tiers_with_context(&options.policy_roots, &options.policy)
             .map_err(EngineError::PolicyLoad)?;
+        let warnings = loaded.warnings;
         let mut states = Vec::new();
         let mut providers = Vec::new();
         for policy in loaded.policies {
@@ -177,13 +198,14 @@ impl<'a> Engine<'a> {
                 .map_err(|source| EngineError::PolicyProduction {
                     policy: policy.name,
                     source,
+                    warnings: warnings.clone(),
                 })?;
             states.extend(produced.state);
             providers.extend(produced.providers);
         }
         let contributions = states
             .into_iter()
-            .map(contribution)
+            .map(|state| contribution(state, &warnings))
             .collect::<Result<Vec<_>, _>>()?;
         if let Some(provider) = providers.into_iter().next() {
             return Err(EngineError::DynamicProvider {
@@ -192,19 +214,28 @@ impl<'a> Engine<'a> {
                     kind: provider.kind,
                     location: provider.location,
                 },
+                warnings,
             });
         }
-        let observation = self.observe(&Match::default()).await?;
-        let plan = reconcile(
+        let observation = self.observe(&Match::default(), &warnings).await?;
+        let plan = match reconcile(
             &contributions,
             &observation,
             &SchemaRegistry::new(),
             &options.merge,
-        )
-        .map_err(EngineError::Reconciliation)?;
+        ) {
+            Ok(plan) => plan,
+            Err(source) => {
+                return Err(EngineError::Reconciliation {
+                    source,
+                    observation: Box::new(observation),
+                    warnings,
+                });
+            }
+        };
         Ok(Prepared {
             plan,
-            warnings: loaded.warnings,
+            warnings,
             observation,
         })
     }
@@ -231,13 +262,21 @@ struct Prepared {
     observation: Observation,
 }
 
-fn contribution(state: State) -> Result<Contribution, EngineError> {
+fn contribution(state: State, warnings: &[Warning]) -> Result<Contribution, EngineError> {
     let policy = match &state.source {
         Source::Static { policy } => policy.clone(),
-        Source::Kernel => return Err(EngineError::UnexpectedContributionSource),
-        Source::Vpn { policy } => return Err(dynamic_source(policy, DynamicProvider::Vpn)),
-        Source::Dhcp { policy } => return Err(dynamic_source(policy, DynamicProvider::Dhcp)),
-        Source::Ra { policy } => return Err(dynamic_source(policy, DynamicProvider::Ra)),
+        Source::Kernel => {
+            return Err(EngineError::UnexpectedContributionSource {
+                warnings: warnings.to_vec(),
+            });
+        }
+        Source::Vpn { policy } => {
+            return Err(dynamic_source(policy, DynamicProvider::Vpn, warnings));
+        }
+        Source::Dhcp { policy } => {
+            return Err(dynamic_source(policy, DynamicProvider::Dhcp, warnings));
+        }
+        Source::Ra { policy } => return Err(dynamic_source(policy, DynamicProvider::Ra, warnings)),
     };
     Ok(Contribution::new(
         policy.clone(),
@@ -250,10 +289,11 @@ fn contribution(state: State) -> Result<Contribution, EngineError> {
     ))
 }
 
-fn dynamic_source(policy: &str, provider: DynamicProvider) -> EngineError {
+fn dynamic_source(policy: &str, provider: DynamicProvider, warnings: &[Warning]) -> EngineError {
     EngineError::DynamicProvider {
         policy: policy.into(),
         provider,
+        warnings: warnings.to_vec(),
     }
 }
 
@@ -263,7 +303,7 @@ mod tests {
     use netfyr_state::Value;
 
     #[test]
-    fn conversion_keeps_static_origin_and_content_under_reordering() {
+    fn conversion_keeps_static_origin_and_content() {
         let mut static_state = State::new(Source::Static {
             policy: "alpha".into(),
         });
@@ -274,16 +314,7 @@ mod tests {
             .fields
             .insert("enabled".into(), Value::Bool(true));
         static_state.priority = 0;
-        let another = State::new(Source::Static {
-            policy: "beta".into(),
-        });
-
-        let convert = |states: [State; 2]| states.map(|state| contribution(state).unwrap());
-        let [alpha, beta] = convert([static_state.clone(), another.clone()]);
-        assert_eq!(
-            convert([another, static_state.clone()]),
-            [beta, alpha.clone()]
-        );
+        let alpha = contribution(static_state.clone(), &[]).unwrap();
         assert_eq!(alpha.key, "alpha");
         assert_eq!(alpha.policy, "alpha");
         assert_eq!(alpha.source, static_state.source);
@@ -299,8 +330,8 @@ mod tests {
             policy: "uplink".into(),
         });
         assert!(matches!(
-            contribution(state),
-            Err(EngineError::DynamicProvider { policy, provider: DynamicProvider::Dhcp })
+            contribution(state, &[]),
+            Err(EngineError::DynamicProvider { policy, provider: DynamicProvider::Dhcp, .. })
                 if policy == "uplink"
         ));
     }

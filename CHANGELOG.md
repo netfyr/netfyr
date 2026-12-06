@@ -20,7 +20,9 @@ they name carry that history.
 
 - Query namespace-bound interface state and execute explicit Ethernet/veth MTU,
   administrative-state, and IPv4 operations with dry-run validation and
-  per-operation failure reports (core/004-network-backend).
+  per-operation failure reports. Apply and preview also report backend request
+  failures on empty plans, and a lost apply reply leaves individual outcomes
+  unknown (core/004-network-backend).
 
 - Decode YAML values from their schema path instead of globally inferring IP
   types from string contents (core/002-schema-validation).
@@ -36,3 +38,6 @@ they name carry that history.
   definitions by name across an ordered search path
   (`DEFAULT_POLICY_PATHS`), with the highest-precedence tier shadowing a
   same-named policy (core/005-reconciliation).
+- Load visible YAML file symlinks without traversing directory symlinks.
+  An existing policy tier root that is not a directory is an error
+  (core/003-policies).
