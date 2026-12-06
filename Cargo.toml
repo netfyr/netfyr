@@ -5,6 +5,7 @@ members = [
     "crates/netfyr-policy",
     "crates/netfyr-backend",
     "crates/netfyr-reconcile",
+    "crates/netfyr-engine",
     "tests/integration/probe",
 ]
 
