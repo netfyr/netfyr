@@ -377,6 +377,49 @@ impl fmt::Display for PolicyError {
 
 impl std::error::Error for PolicyError {}
 
+/// A policy load failure together with the tier and path where it occurred.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyLoadError {
+    /// The configured tier root.
+    pub tier: PathBuf,
+    /// The policy file, directory, or tier root involved in the failure.
+    pub path: PathBuf,
+    /// The original policy error.
+    pub source: PolicyError,
+}
+
+impl PolicyLoadError {
+    fn new(tier: &Path, path: &Path, source: PolicyError) -> Self {
+        Self {
+            tier: tier.to_path_buf(),
+            path: path.to_path_buf(),
+            source,
+        }
+    }
+
+    fn io(tier: &Path, path: &Path, error: std::io::Error) -> Self {
+        Self::new(tier, path, PolicyError::Io(error.to_string()))
+    }
+}
+
+impl fmt::Display for PolicyLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "policy tier {} at {}: {}",
+            self.tier.display(),
+            self.path.display(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for PolicyLoadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 /// Load one YAML policy file.
 pub fn load_policy_file(
     path: impl AsRef<Path>,
@@ -397,17 +440,28 @@ pub fn load_policy_dir(
     path: impl AsRef<Path>,
     options: ApplyOptions,
 ) -> Result<LoadOutcome, PolicyError> {
-    let root = path.as_ref();
+    load_policy_dir_with_context(path.as_ref(), &options).map_err(|error| error.source)
+}
+
+fn load_policy_dir_with_context(
+    root: &Path,
+    options: &ApplyOptions,
+) -> Result<LoadOutcome, PolicyLoadError> {
     let mut files = Vec::new();
     collect_policy_files(root, root, &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let mut outcome = LoadOutcome::default();
     let mut names = IndexMap::<String, ()>::new();
     for (_, file) in files {
-        let loaded = load_policy_file(&file, options.clone())?;
+        let loaded = load_policy_file(&file, options.clone())
+            .map_err(|source| PolicyLoadError::new(root, &file, source))?;
         for policy in loaded.policies {
             if names.contains_key(&policy.name) {
-                return Err(PolicyError::DuplicateName(policy.name));
+                return Err(PolicyLoadError::new(
+                    root,
+                    &file,
+                    PolicyError::DuplicateName(policy.name),
+                ));
             }
             names.insert(policy.name.clone(), ());
             outcome.policies.push(policy);
@@ -437,6 +491,14 @@ pub fn load_policy_tiers(
     roots: &[impl AsRef<Path>],
     options: &ApplyOptions,
 ) -> Result<LoadOutcome, PolicyError> {
+    load_policy_tiers_with_context(roots, options).map_err(|error| error.source)
+}
+
+/// Load policy tiers as in [`load_policy_tiers`], retaining the failing path.
+pub fn load_policy_tiers_with_context(
+    roots: &[impl AsRef<Path>],
+    options: &ApplyOptions,
+) -> Result<LoadOutcome, PolicyLoadError> {
     let mut selected: IndexMap<String, Policy> = IndexMap::new();
     let mut warnings = Vec::new();
     for root in roots {
@@ -447,9 +509,9 @@ pub fn load_policy_tiers(
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => continue,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(PolicyError::Io(error.to_string())),
+            Err(error) => return Err(PolicyLoadError::io(root, root, error)),
         }
-        let tier = load_policy_dir(root, options.clone())?;
+        let tier = load_policy_dir_with_context(root, options)?;
         for policy in tier.policies {
             selected.entry(policy.name.clone()).or_insert(policy);
         }
@@ -465,9 +527,9 @@ fn collect_policy_files(
     root: &Path,
     path: &Path,
     files: &mut Vec<(PathBuf, PathBuf)>,
-) -> Result<(), PolicyError> {
-    for entry in fs::read_dir(path).map_err(|error| PolicyError::Io(error.to_string()))? {
-        let entry = entry.map_err(|error| PolicyError::Io(error.to_string()))?;
+) -> Result<(), PolicyLoadError> {
+    for entry in fs::read_dir(path).map_err(|error| PolicyLoadError::io(root, path, error))? {
+        let entry = entry.map_err(|error| PolicyLoadError::io(root, path, error))?;
         let name = entry.file_name();
         if name.to_string_lossy().starts_with('.') {
             continue;
@@ -475,7 +537,7 @@ fn collect_policy_files(
         let entry_path = entry.path();
         let file_type = entry
             .file_type()
-            .map_err(|error| PolicyError::Io(error.to_string()))?;
+            .map_err(|error| PolicyLoadError::io(root, &entry_path, error))?;
         if file_type.is_symlink() {
             continue;
         }

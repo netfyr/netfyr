@@ -8,8 +8,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use netfyr_policy::{DEFAULT_POLICY_PATHS, PolicyError, load_policy_dir, load_policy_tiers};
-use netfyr_state::{ApplyOptions, Value};
+use netfyr_policy::{
+    DEFAULT_POLICY_PATHS, PolicyError, load_policy_dir, load_policy_tiers,
+    load_policy_tiers_with_context,
+};
+use netfyr_state::{ApplyOptions, ValidationError, Value};
 
 /// A fresh temporary tier root; the caller removes it when done.
 fn tier_root(label: &str) -> PathBuf {
@@ -113,13 +116,13 @@ fn unstattable_root_fails_hard_absent_root_is_skipped() {
     let tier_dir = tier.clone();
     fs::write(tier.join("file.yaml"), "not a directory\n").unwrap();
 
-    let error = load_policy_tiers(
-        &[tier.join("file.yaml").join("policies")],
-        &ApplyOptions::default(),
-    )
-    .expect_err("a root that cannot be stat'ed must fail the load");
+    let invalid = tier.join("file.yaml").join("policies");
+    let error = load_policy_tiers_with_context(&[&invalid], &ApplyOptions::default())
+        .expect_err("a root that cannot be stat'ed must fail the load");
+    assert_eq!(error.tier, invalid);
+    assert_eq!(error.path, invalid);
     assert!(
-        matches!(&error, PolicyError::Io(_)),
+        matches!(&error.source, PolicyError::Io(_)),
         "expected an Io error, got {error:?}"
     );
 
@@ -157,12 +160,53 @@ fn us6_3_duplicate_names_within_one_tier_fail_before_planning() {
     );
 
     // And it fails the tiered load as well: no planning ever runs.
-    let error = load_policy_tiers(&[tier], &ApplyOptions::default())
+    let error = load_policy_tiers(&[&tier], &ApplyOptions::default())
         .expect_err("the tiered load must fail before planning");
     assert!(
         matches!(&error, PolicyError::DuplicateName(name) if name == "dup"),
         "expected the duplicate-name error, got {error:?}"
     );
 
+    let detailed = load_policy_tiers_with_context(&[&tier], &ApplyOptions::default()).unwrap_err();
+    assert_eq!(detailed.tier, tier);
+    assert_eq!(detailed.path, tier.join("b.yaml"));
+    assert_eq!(detailed.source, error);
+
     let _ = fs::remove_dir_all(&tier_dir);
+}
+
+#[test]
+fn invalid_nested_policy_reports_the_tier_file_and_validation_error() {
+    let high = tier_root("valid");
+    let low = tier_root("invalid");
+    let file = low.join("office/network.yaml");
+    fs::create_dir_all(low.join("office")).unwrap();
+    fs::write(&file, "match: { name: eth0 }\nunknown-field: true\n").unwrap();
+
+    let error =
+        load_policy_tiers_with_context(&[&high, &low], &ApplyOptions::default()).unwrap_err();
+    assert_eq!(error.tier, low);
+    assert_eq!(error.path, file);
+    assert!(matches!(
+        &error.source,
+        PolicyError::Validation(violations)
+            if matches!(&violations[..], [ValidationError::UnknownField { path, .. }] if path == "unknown-field")
+    ));
+
+    let _ = fs::remove_dir_all(high);
+    let _ = fs::remove_dir_all(low);
+}
+
+#[test]
+fn policy_read_error_identifies_the_file() {
+    let tier = tier_root("read");
+    let file = tier.join("invalid-utf8.yaml");
+    fs::write(&file, [0xff]).unwrap();
+
+    let error = load_policy_tiers_with_context(&[&tier], &ApplyOptions::default()).unwrap_err();
+    assert_eq!(error.tier, tier);
+    assert_eq!(error.path, file);
+    assert!(matches!(&error.source, PolicyError::Io(_)));
+
+    let _ = fs::remove_dir_all(tier);
 }
