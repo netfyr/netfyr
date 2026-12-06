@@ -257,6 +257,7 @@ dependencies = [
  "futures-util",
  "libc",
  "netfyr-backend",
+ "netfyr-engine",
  "netfyr-state",
  "serde_json",
  "tokio",
