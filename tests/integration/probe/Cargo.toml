@@ -1,6 +1,6 @@
 [package]
 name = "netfyr-backend-probe"
-description = "JSON-line driver of NetworkBackend for the acceptance harness"
+description = "JSON-line driver of the network backend and engine for the acceptance harness"
 publish = false
 edition.workspace = true
 version.workspace = true
@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 netfyr-backend = { path = "../../../crates/netfyr-backend" }
+netfyr-engine = { path = "../../../crates/netfyr-engine" }
 netfyr-state = { path = "../../../crates/netfyr-state" }
 futures-util = "0.3"
 libc = "0.2"
