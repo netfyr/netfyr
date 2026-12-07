@@ -5,11 +5,15 @@
 //! to one device.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use netfyr_policy::{DEFAULT_POLICY_PATHS, PolicyError, load_policy_dir, load_policy_tiers};
-use netfyr_state::{ApplyOptions, Value};
+use netfyr_policy::{
+    DEFAULT_POLICY_PATHS, PolicyError, load_policy_dir, load_policy_tiers,
+    load_policy_tiers_with_context,
+};
+use netfyr_state::{ApplyOptions, Error as StateError, ValidationError, Value};
 
 /// A fresh temporary tier root; the caller removes it when done.
 fn tier_root(label: &str) -> PathBuf {
@@ -113,13 +117,16 @@ fn unstattable_root_fails_hard_absent_root_is_skipped() {
     let tier_dir = tier.clone();
     fs::write(tier.join("file.yaml"), "not a directory\n").unwrap();
 
-    let error = load_policy_tiers(
-        &[tier.join("file.yaml").join("policies")],
-        &ApplyOptions::default(),
-    )
-    .expect_err("a root that cannot be stat'ed must fail the load");
+    let invalid = tier.join("file.yaml").join("policies");
+    let original = fs::metadata(&invalid).unwrap_err();
+    let error = load_policy_tiers_with_context(&[&invalid], &ApplyOptions::default())
+        .expect_err("a root that cannot be stat'ed must fail the load");
+    assert_eq!(error.tier, invalid);
+    assert_eq!(error.path, invalid);
+    assert_eq!(error.io_kind, Some(original.kind()));
+    assert_eq!(error.raw_os_error, original.raw_os_error());
     assert!(
-        matches!(&error, PolicyError::Io(_)),
+        matches!(&error.source, PolicyError::Io(_)),
         "expected an Io error, got {error:?}"
     );
 
@@ -157,12 +164,138 @@ fn us6_3_duplicate_names_within_one_tier_fail_before_planning() {
     );
 
     // And it fails the tiered load as well: no planning ever runs.
-    let error = load_policy_tiers(&[tier], &ApplyOptions::default())
+    let error = load_policy_tiers(&[&tier], &ApplyOptions::default())
         .expect_err("the tiered load must fail before planning");
     assert!(
         matches!(&error, PolicyError::DuplicateName(name) if name == "dup"),
         "expected the duplicate-name error, got {error:?}"
     );
 
+    let detailed = load_policy_tiers_with_context(&[&tier], &ApplyOptions::default()).unwrap_err();
+    assert_eq!(detailed.tier, tier);
+    assert_eq!(detailed.path, tier.join("b.yaml"));
+    assert_eq!(detailed.source, error);
+
     let _ = fs::remove_dir_all(&tier_dir);
+}
+
+#[test]
+fn invalid_nested_policy_reports_the_tier_file_and_validation_error() {
+    let high = tier_root("valid");
+    let low = tier_root("invalid");
+    let file = low.join("office/network.yaml");
+    fs::create_dir_all(low.join("office")).unwrap();
+    fs::write(&file, "match: { name: eth0 }\nunknown-field: true\n").unwrap();
+
+    let error =
+        load_policy_tiers_with_context(&[&high, &low], &ApplyOptions::default()).unwrap_err();
+    assert_eq!(error.tier, low);
+    assert_eq!(error.path, file);
+    assert!(matches!(
+        &error.source,
+        PolicyError::Validation(violations)
+            if matches!(&violations[..], [ValidationError::UnknownField { path, .. }] if path == "unknown-field")
+    ));
+
+    let _ = fs::remove_dir_all(high);
+    let _ = fs::remove_dir_all(low);
+}
+
+#[test]
+fn policy_read_error_identifies_the_file() {
+    let tier = tier_root("read");
+    let file = tier.join("invalid-utf8.yaml");
+    fs::write(&file, [0xff]).unwrap();
+
+    let error = load_policy_tiers_with_context(&[&tier], &ApplyOptions::default()).unwrap_err();
+    assert_eq!(error.tier, tier);
+    assert_eq!(error.path, file);
+    assert!(matches!(&error.source, PolicyError::Io(_)));
+    assert_eq!(error.io_kind, Some(ErrorKind::InvalidData));
+
+    let _ = fs::remove_dir_all(tier);
+}
+
+#[test]
+fn tier_loads_visible_file_symlinks_without_following_directory_symlinks() {
+    let tier = tier_root("links");
+    let definitions = tier_root("definitions");
+    let file = definitions.join("uplink.yaml");
+    fs::write(&file, "match: { name: eth0 }\nmtu: 9000\n").unwrap();
+    std::os::unix::fs::symlink(&file, tier.join("a.yaml")).unwrap();
+    std::os::unix::fs::symlink(&file, tier.join(".hidden.yaml")).unwrap();
+    std::os::unix::fs::symlink(&definitions, tier.join("z.yaml")).unwrap();
+
+    let result = load_policy_tiers_with_context(&[&tier], &ApplyOptions::default());
+    fs::remove_dir_all(tier).unwrap();
+    fs::remove_dir_all(definitions).unwrap();
+    let names: Vec<_> = result
+        .unwrap()
+        .policies
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    assert_eq!(names, ["a"]);
+}
+
+#[test]
+fn dangling_file_symlink_does_not_preempt_an_earlier_policy_error() {
+    let tier = tier_root("link-order");
+    let invalid = tier.join("a.yaml");
+    fs::write(&invalid, "match: { name: eth0 }\nunknown: true\n").unwrap();
+    std::os::unix::fs::symlink(tier.join("missing"), tier.join("z.yaml")).unwrap();
+
+    let result = load_policy_tiers_with_context(&[&tier], &ApplyOptions::default());
+    fs::remove_dir_all(tier).unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(error.path, invalid);
+    assert!(matches!(error.source, PolicyError::Validation(_)));
+}
+
+#[test]
+fn existing_file_is_not_an_empty_tier() {
+    let tier = tier_root("file-root");
+    let root = tier.join("not-a-directory");
+    fs::write(&root, "not a directory\n").unwrap();
+
+    let result = load_policy_tiers_with_context(&[&root], &ApplyOptions::default());
+    fs::remove_dir_all(tier).unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(error.tier, root);
+    assert_eq!(error.path, root);
+    assert!(matches!(error.source, PolicyError::Io(_)));
+    assert_eq!(error.io_kind, Some(ErrorKind::NotADirectory));
+}
+
+#[test]
+fn query_form_error_identifies_the_offending_list_entry() {
+    let tier = tier_root("entry-index");
+    let file = tier.join("uplinks.yaml");
+    fs::write(&file, "- name: eth0\n  mtu: 1400\n- mtu: 1500\n").unwrap();
+
+    let result = load_policy_tiers_with_context(&[&tier], &ApplyOptions::default());
+    fs::remove_dir_all(tier).unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(error.path, file);
+    assert!(matches!(
+        error.source,
+        PolicyError::State(StateError::NoMatchField { field, state_index: 1 }) if field == "name"
+    ));
+}
+
+#[test]
+fn provider_only_container_cannot_leak_into_static_fields() {
+    let tier = tier_root("empty-provider-domain");
+    let file = tier.join("uplink.yaml");
+    fs::write(&file, "match: { name: eth0 }\nmtu: 1400\nipv6: {}\n").unwrap();
+
+    let result = load_policy_tiers_with_context(&[&tier], &ApplyOptions::default());
+    fs::remove_dir_all(tier).unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(error.path, file);
+    assert!(matches!(
+        &error.source,
+        PolicyError::Validation(violations)
+            if matches!(&violations[..], [ValidationError::UnknownField { path, .. }] if path == "ipv6")
+    ));
 }

@@ -9,7 +9,7 @@ mod render;
 mod types;
 
 pub use error::ReconcileError;
-pub use render::{render_json, render_text};
+pub use render::{diagnostic_text, render_changes_text, render_json, render_text};
 pub use types::*;
 
 use std::collections::{BTreeMap, BTreeSet};

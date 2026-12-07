@@ -1,10 +1,12 @@
 use std::io::{self, BufRead, Write};
 use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 
 use netfyr_backend::{
     BackendError, FailedOperation, NetlinkBackend, NetworkBackend, OperationContext, PlannedStatus,
     SkipReason,
 };
+use netfyr_engine::{Engine, EngineError, OperationOptions};
 use netfyr_state::plan::{
     AddressGroupPrecondition, AddressObservation, Diagnostic, FieldChange, InterfaceId,
     Ipv4Address, Observation, Operation, OperationKind, StateDiff,
@@ -270,6 +272,55 @@ fn cache_query(cached: &mut Observation, fresh: &Observation) {
     }
 }
 
+fn selector(input: &Json) -> Match {
+    let selector = &input["selector"];
+    Match {
+        name: selector["name"].as_str().map(str::to_owned),
+        r#type: selector["type"].as_str().map(str::to_owned),
+        mac: selector["mac"].as_str().map(str::to_owned),
+        driver: selector["driver"].as_str().map(str::to_owned),
+        pci_path: selector["pci_path"].as_str().map(str::to_owned),
+    }
+}
+
+async fn engine_request(input: &Json, engine: &Engine<'_>) -> Result<Json, String> {
+    let result = match string_field(input, "op")?.as_str() {
+        "query" => engine.query(&selector(input)).await.map(|result| {
+            let mut response = observation_json(&result.observation);
+            response["yaml"] = json!(result.yaml);
+            response
+        }),
+        op @ ("apply" | "preview") => {
+            let options = OperationOptions {
+                policy_roots: vec![PathBuf::from(string_field(input, "policy_root")?)],
+                ..OperationOptions::default()
+            };
+            if op == "apply" {
+                engine
+                    .apply(&options)
+                    .await
+                    .map(|report| report.render_json())
+            } else {
+                engine
+                    .preview(&options)
+                    .await
+                    .map(|report| report.render_json())
+            }
+        }
+        _ => return Err("unknown engine probe command".to_owned()),
+    };
+    Ok(result.unwrap_or_else(|error| match error {
+        EngineError::BackendQuery { source, .. } => json!({"error": error_json(&source)}),
+        EngineError::BackendApply(report) => {
+            json!({"engine_error": "BackendApply", "report": report.render_json()})
+        }
+        EngineError::BackendDryRun(report) => {
+            json!({"engine_error": "BackendDryRun", "report": report.render_json()})
+        }
+        error => json!({"error": {"message": error.to_string()}}),
+    }))
+}
+
 async fn request(
     input: &Json,
     backends: &[NetlinkBackend],
@@ -300,28 +351,19 @@ async fn request(
                 (Err(error), _) | (_, Err(error)) => Ok(json!({"error": error_json(&error)})),
             }
         }
-        "query" => {
-            let selector = &input["selector"];
-            let selector = Match {
-                name: selector["name"].as_str().map(str::to_owned),
-                r#type: selector["type"].as_str().map(str::to_owned),
-                mac: selector["mac"].as_str().map(str::to_owned),
-                driver: selector["driver"].as_str().map(str::to_owned),
-                pci_path: selector["pci_path"].as_str().map(str::to_owned),
-            };
-            match backend.query(&selector).await {
-                Ok(observation) => {
-                    cache_query(&mut cache[index], &observation);
-                    Ok(observation_json(&observation))
-                }
-                Err(error) => Ok(json!({"error": error_json(&error)})),
+        "query" => match backend.query(&selector(input)).await {
+            Ok(observation) => {
+                cache_query(&mut cache[index], &observation);
+                Ok(observation_json(&observation))
             }
-        }
+            Err(error) => Ok(json!({"error": error_json(&error)})),
+        },
         "apply" => {
             let diff = plan(input, &cache[index])?;
             let report = backend.apply(&diff).await;
             Ok(json!({
                 "success": report.is_success(),
+                "request_error": report.request_error.as_ref().map(error_json),
                 "succeeded": report.succeeded.iter().map(context_json).collect::<Vec<_>>(),
                 "failed": report.failed.iter().map(failed_json).collect::<Vec<_>>(),
                 "skipped": report.skipped.iter().map(|entry| json!({
@@ -335,6 +377,7 @@ async fn request(
             let report = backend.dry_run(&diff).await;
             Ok(json!({
                 "success": report.is_success(),
+                "request_error": report.request_error.as_ref().map(error_json),
                 "operations": report.operations.iter().map(|entry| json!({
                     "context": context_json(&entry.context),
                     "skip": match &entry.status {
@@ -364,13 +407,27 @@ fn open_test_namespace(path: String) -> Result<NetlinkBackend, Box<dyn std::erro
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let backends = std::env::args()
-        .skip(1)
-        .map(open_test_namespace)
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut args = std::env::args().skip(1).peekable();
+    let engine = args.next_if(|arg| arg == "--engine-current").is_some();
+    let backends = if engine {
+        let path = args.next().ok_or("pass the disposable namespace path")?;
+        if args.next().is_some() {
+            return Err("engine mode requires exactly one namespace path".into());
+        }
+        let own = std::fs::metadata("/proc/thread-self/ns/net")?;
+        let target = std::fs::metadata(&path)?;
+        if (own.dev(), own.ino()) != (target.dev(), target.ino()) {
+            return Err(format!("engine probe must start in {path}").into());
+        }
+        vec![NetlinkBackend::current()?]
+    } else {
+        args.map(open_test_namespace)
+            .collect::<Result<Vec<_>, _>>()?
+    };
     if backends.is_empty() {
         return Err("pass at least one namespace path".into());
     }
+    let engine = engine.then(|| Engine::new(&backends[0]));
     let mut cache = vec![Observation::default(); backends.len()];
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -380,7 +437,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for line in stdin.lock().lines() {
         let response = match serde_json::from_str::<Json>(&line?) {
             Ok(input) => runtime
-                .block_on(request(&input, &backends, &mut cache))
+                .block_on(async {
+                    if let Some(engine) = &engine {
+                        engine_request(&input, engine).await
+                    } else {
+                        request(&input, &backends, &mut cache).await
+                    }
+                })
                 .unwrap_or_else(|message| json!({"probe_error": message})),
             Err(error) => json!({"probe_error": format!("invalid request: {error}")}),
         };

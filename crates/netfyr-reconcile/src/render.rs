@@ -19,6 +19,15 @@ fn change_source<'a>(plan: &'a ReconcilePlan, change: &FieldChange) -> Option<&'
 /// implement it in execution order, so a rebuild's transient removals are
 /// visible (FR-009, FR-010).
 pub fn render_text(plan: &ReconcilePlan) -> String {
+    let mut text = render_changes_text(plan);
+    for diagnostic in &plan.diagnostics {
+        text.push_str(&format!("diagnostic: {}\n", diagnostic_text(diagnostic)));
+    }
+    text
+}
+
+/// Render the changes and ordered operations for callers that present diagnostics separately.
+pub fn render_changes_text(plan: &ReconcilePlan) -> String {
     let operations = &plan.diff().operations;
     let mut listed = vec![false; operations.len()];
     let mut text = String::new();
@@ -60,9 +69,6 @@ pub fn render_text(plan: &ReconcilePlan) -> String {
                 operation_text(index, operation)
             ));
         }
-    }
-    for diagnostic in &plan.diagnostics {
-        text.push_str(&format!("diagnostic: {}\n", diagnostic_text(diagnostic)));
     }
     text
 }
@@ -229,7 +235,8 @@ fn identity_json(identity: &ConflictIdentity) -> JsonValue {
     }
 }
 
-pub(crate) fn diagnostic_text(diagnostic: &Diagnostic) -> String {
+/// Format one diagnostic without a heading or trailing newline.
+pub fn diagnostic_text(diagnostic: &Diagnostic) -> String {
     match diagnostic {
         Diagnostic::ValueConflict(conflict) => {
             let identity = match &conflict.identity {

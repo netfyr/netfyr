@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
@@ -235,10 +236,7 @@ impl Policy {
         let registry = ProviderRegistry;
         let schemas = registry.schema_registry();
         let candidate = self.candidate_state();
-        let errors = schemas.validate_writable(&candidate);
-        if !errors.is_empty() {
-            return Err(PolicyError::Validation(errors));
-        }
+        validate_policy_state(&candidate, &schemas)?;
 
         let mut fields = self.fields.clone();
         let mut providers = Vec::new();
@@ -375,7 +373,65 @@ impl fmt::Display for PolicyError {
     }
 }
 
-impl std::error::Error for PolicyError {}
+impl std::error::Error for PolicyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::State(source) => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// A policy load failure together with the tier and path where it occurred.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyLoadError {
+    /// The configured tier root.
+    pub tier: PathBuf,
+    /// The policy file, directory, or tier root involved in the failure.
+    pub path: PathBuf,
+    pub source: PolicyError,
+    /// The originating I/O error kind, if loading failed before parsing.
+    pub io_kind: Option<io::ErrorKind>,
+    pub raw_os_error: Option<i32>,
+}
+
+impl PolicyLoadError {
+    fn new(tier: &Path, path: &Path, source: PolicyError) -> Self {
+        Self {
+            tier: tier.to_path_buf(),
+            path: path.to_path_buf(),
+            source,
+            io_kind: None,
+            raw_os_error: None,
+        }
+    }
+
+    fn io(tier: &Path, path: &Path, error: io::Error) -> Self {
+        Self {
+            io_kind: Some(error.kind()),
+            raw_os_error: error.raw_os_error(),
+            ..Self::new(tier, path, PolicyError::Io(error.to_string()))
+        }
+    }
+}
+
+impl fmt::Display for PolicyLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "policy tier {} at {}: {}",
+            self.tier.display(),
+            self.path.display(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for PolicyLoadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
 
 /// Load one YAML policy file.
 pub fn load_policy_file(
@@ -384,30 +440,59 @@ pub fn load_policy_file(
 ) -> Result<LoadOutcome, PolicyError> {
     let path = path.as_ref();
     let input = fs::read_to_string(path).map_err(|error| PolicyError::Io(error.to_string()))?;
+    parse_policy_file(path, &input, &options)
+}
+
+fn parse_policy_file(
+    path: &Path,
+    input: &str,
+    options: &ApplyOptions,
+) -> Result<LoadOutcome, PolicyError> {
     let stem = path
         .file_stem()
         .and_then(|stem| stem.to_str())
         .filter(|stem| !stem.is_empty())
         .ok_or(PolicyError::EmptyName)?;
-    load_document(&input, stem, &options)
+    load_document(input, stem, options)
 }
 
 /// Recursively load visible `.yaml` and `.yml` files in lexical relative-path order.
+/// File symlinks are permitted, but directory symlinks are not traversed.
 pub fn load_policy_dir(
     path: impl AsRef<Path>,
     options: ApplyOptions,
 ) -> Result<LoadOutcome, PolicyError> {
-    let root = path.as_ref();
+    load_policy_dir_with_context(path.as_ref(), &options).map_err(|error| error.source)
+}
+
+fn load_policy_dir_with_context(
+    root: &Path,
+    options: &ApplyOptions,
+) -> Result<LoadOutcome, PolicyLoadError> {
     let mut files = Vec::new();
     collect_policy_files(root, root, &mut files)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.sort_unstable();
     let mut outcome = LoadOutcome::default();
     let mut names = IndexMap::<String, ()>::new();
-    for (_, file) in files {
-        let loaded = load_policy_file(&file, options.clone())?;
+    for (file, is_symlink) in files {
+        if is_symlink
+            && !fs::metadata(&file)
+                .map_err(|error| PolicyLoadError::io(root, &file, error))?
+                .is_file()
+        {
+            continue;
+        }
+        let input =
+            fs::read_to_string(&file).map_err(|error| PolicyLoadError::io(root, &file, error))?;
+        let loaded = parse_policy_file(&file, &input, options)
+            .map_err(|source| PolicyLoadError::new(root, &file, source))?;
         for policy in loaded.policies {
             if names.contains_key(&policy.name) {
-                return Err(PolicyError::DuplicateName(policy.name));
+                return Err(PolicyLoadError::new(
+                    root,
+                    &file,
+                    PolicyError::DuplicateName(policy.name),
+                ));
             }
             names.insert(policy.name.clone(), ());
             outcome.policies.push(policy);
@@ -429,27 +514,39 @@ pub const DEFAULT_POLICY_PATHS: &[&str] = &[
 /// definitions by policy name: the first tier to define a name wins
 /// wholesale (shadowing), while distinct names coexist across tiers.
 ///
-/// A root that is absent or not a directory is skipped; a root that
-/// exists but cannot be stat'ed or read is a hard [`PolicyError::Io`].
+/// An absent root is skipped. An existing root that is not a directory,
+/// cannot be read, or cannot be inspected is a hard [`PolicyError::Io`].
 /// Each tier is loaded with [`load_policy_dir`], so its duplicate and
 /// validation rules apply per tier.
 pub fn load_policy_tiers(
     roots: &[impl AsRef<Path>],
     options: &ApplyOptions,
 ) -> Result<LoadOutcome, PolicyError> {
+    load_policy_tiers_with_context(roots, options).map_err(|error| error.source)
+}
+
+/// Load policy tiers as in [`load_policy_tiers`], retaining the failing path.
+pub fn load_policy_tiers_with_context(
+    roots: &[impl AsRef<Path>],
+    options: &ApplyOptions,
+) -> Result<LoadOutcome, PolicyLoadError> {
     let mut selected: IndexMap<String, Policy> = IndexMap::new();
     let mut warnings = Vec::new();
     for root in roots {
         let root = root.as_ref();
-        // `is_dir()` would turn metadata errors into false; only an
-        // absent root or a genuine non-directory is skipped.
         match fs::metadata(root) {
             Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => continue,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(PolicyError::Io(error.to_string())),
+            Ok(_) => {
+                return Err(PolicyLoadError::io(
+                    root,
+                    root,
+                    io::ErrorKind::NotADirectory.into(),
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(PolicyLoadError::io(root, root, error)),
         }
-        let tier = load_policy_dir(root, options.clone())?;
+        let tier = load_policy_dir_with_context(root, options)?;
         for policy in tier.policies {
             selected.entry(policy.name.clone()).or_insert(policy);
         }
@@ -464,10 +561,10 @@ pub fn load_policy_tiers(
 fn collect_policy_files(
     root: &Path,
     path: &Path,
-    files: &mut Vec<(PathBuf, PathBuf)>,
-) -> Result<(), PolicyError> {
-    for entry in fs::read_dir(path).map_err(|error| PolicyError::Io(error.to_string()))? {
-        let entry = entry.map_err(|error| PolicyError::Io(error.to_string()))?;
+    files: &mut Vec<(PathBuf, bool)>,
+) -> Result<(), PolicyLoadError> {
+    for entry in fs::read_dir(path).map_err(|error| PolicyLoadError::io(root, path, error))? {
+        let entry = entry.map_err(|error| PolicyLoadError::io(root, path, error))?;
         let name = entry.file_name();
         if name.to_string_lossy().starts_with('.') {
             continue;
@@ -475,27 +572,19 @@ fn collect_policy_files(
         let entry_path = entry.path();
         let file_type = entry
             .file_type()
-            .map_err(|error| PolicyError::Io(error.to_string()))?;
-        if file_type.is_symlink() {
-            continue;
-        }
+            .map_err(|error| PolicyLoadError::io(root, &entry_path, error))?;
         if file_type.is_dir() {
             collect_policy_files(root, &entry_path, files)?;
-        } else if file_type.is_file()
-            && matches!(
-                entry_path
-                    .extension()
-                    .and_then(|extension| extension.to_str()),
-                Some("yaml" | "yml")
-            )
-        {
-            files.push((
-                entry_path
-                    .strip_prefix(root)
-                    .expect("walked file stays below root")
-                    .to_path_buf(),
-                entry_path,
-            ));
+            continue;
+        }
+        if !matches!(
+            entry_path.extension().and_then(|ext| ext.to_str()),
+            Some("yaml" | "yml")
+        ) {
+            continue;
+        }
+        if file_type.is_file() || file_type.is_symlink() {
+            files.push((entry_path, file_type.is_symlink()));
         }
     }
     Ok(())
@@ -535,7 +624,8 @@ fn load_document(
         } else {
             stem.to_string()
         };
-        let (policy, warnings) = policy_from_mapping(mapping, fallback, options)?;
+        let (policy, warnings) = policy_from_mapping(mapping, fallback, options)
+            .map_err(|error| policy_entry_error(error, index))?;
         if names.contains_key(&policy.name) {
             return Err(PolicyError::DuplicateName(policy.name));
         }
@@ -544,6 +634,19 @@ fn load_document(
         outcome.warnings.extend(warnings);
     }
     Ok(outcome)
+}
+
+fn policy_entry_error(mut error: PolicyError, index: usize) -> PolicyError {
+    match &mut error {
+        PolicyError::State(StateError::NoMatchField { state_index, .. }) => *state_index = index,
+        PolicyError::State(StateError::Validation(errors)) => {
+            for error in errors {
+                error.state_index = index;
+            }
+        }
+        _ => {}
+    }
+    error
 }
 
 fn policy_from_mapping(
@@ -613,6 +716,7 @@ fn policy_from_mapping(
             .into_iter()
             .next()
             .expect("one input state yields one output state");
+        validate_provider_domains(&state, &schemas)?;
     } else {
         validate_policy_state(&state, &schemas)?;
     }
@@ -634,6 +738,36 @@ fn policy_from_mapping(
 
 fn validate_policy_state(state: &State, schemas: &SchemaRegistry) -> Result<(), PolicyError> {
     let errors = schemas.validate_writable(state);
+    if errors.is_empty() {
+        validate_provider_domains(state, schemas)
+    } else {
+        Err(PolicyError::Validation(errors))
+    }
+}
+
+fn validate_provider_domains(state: &State, schemas: &SchemaRegistry) -> Result<(), PolicyError> {
+    let mut builtin = None;
+    let mut errors = Vec::new();
+    for (domain, value) in &state.fields {
+        // The composed registry creates an object for each nested trigger. An
+        // empty object at a provider-only path is not built-in static state.
+        if matches!(value, Value::Map(fields) if fields.is_empty())
+            && ProviderRegistry
+                .registrations()
+                .iter()
+                .any(|provider| provider.domain == domain)
+            && schemas.fragment_fields(domain).is_none()
+            && builtin
+                .get_or_insert_with(SchemaRegistry::new)
+                .field_info("base", domain)
+                .is_none()
+        {
+            errors.push(ValidationError::UnknownField {
+                fragment: "base",
+                path: domain.clone(),
+            });
+        }
+    }
     if errors.is_empty() {
         Ok(())
     } else {

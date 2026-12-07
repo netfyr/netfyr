@@ -37,13 +37,6 @@ fn disconnected() -> BackendError {
     )
 }
 
-fn unreported() -> BackendError {
-    BackendError::new(
-        BackendErrorKind::OutcomeUnknown,
-        "namespace worker stopped before reporting; writes may have applied",
-    )
-}
-
 fn context(error: BackendError, what: &str) -> BackendError {
     BackendError {
         message: format!("{what}: {}", error.message),
@@ -265,8 +258,14 @@ impl NetworkBackend for NetlinkBackend {
             {
                 return failed_report(diff, disconnected());
             }
-            rx.await
-                .unwrap_or_else(|_| failed_report(diff, unreported()))
+            rx.await.unwrap_or_else(|_| ApplyReport {
+                diagnostics: diff.diagnostics.clone(),
+                request_error: Some(BackendError::new(
+                    BackendErrorKind::OutcomeUnknown,
+                    "namespace worker stopped before reporting apply outcomes",
+                )),
+                ..ApplyReport::default()
+            })
         })
     }
 
@@ -281,8 +280,13 @@ impl NetworkBackend for NetlinkBackend {
             {
                 return preview_report(diff, failed_report(diff, disconnected()));
             }
-            rx.await
-                .unwrap_or_else(|_| preview_report(diff, failed_report(diff, disconnected())))
+            rx.await.unwrap_or_else(|_| {
+                let error = BackendError::new(
+                    BackendErrorKind::Internal,
+                    "namespace worker stopped before reporting dry-run validation",
+                );
+                preview_report(diff, failed_report(diff, error))
+            })
         })
     }
 }
@@ -291,10 +295,85 @@ impl NetworkBackend for NetlinkBackend {
 mod tests {
     use std::time::Instant;
 
-    use netfyr_state::plan::{DeviceObservation, InterfaceId};
+    use netfyr_state::plan::{DeviceObservation, InterfaceId, Operation, OperationKind};
     use netfyr_state::{Source, State};
 
     use super::*;
+
+    #[tokio::test]
+    async fn disconnected_worker_rejects_empty_apply_and_preview() {
+        let (sender, receiver) = mpsc::channel(1);
+        let backend = NetlinkBackend {
+            namespace: NamespaceId {
+                device: 4,
+                inode: 1,
+            },
+            sender,
+        };
+        drop(receiver);
+        let diff = StateDiff::default();
+        let apply = backend.apply(&diff).await;
+        let preview = backend.dry_run(&diff).await;
+        assert_eq!((apply.is_success(), preview.is_success()), (false, false));
+        assert_eq!(apply.request_error, Some(disconnected()));
+        assert_eq!(preview.request_error, apply.request_error);
+    }
+
+    #[tokio::test]
+    async fn lost_apply_reply_reports_no_unconfirmed_operation_outcomes() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let namespace = NamespaceId {
+            device: 4,
+            inode: 1,
+        };
+        let backend = NetlinkBackend { namespace, sender };
+        let target = InterfaceId {
+            namespace,
+            index: 7,
+            generation: 1,
+            name: "eth0".into(),
+            device_type: ETHERNET.into(),
+            mac: None,
+        };
+        let diff = StateDiff {
+            operations: vec![
+                Operation {
+                    target: target.clone(),
+                    kind: OperationKind::SetMtu(1600),
+                    depends_on: Vec::new(),
+                    address_group: None,
+                },
+                Operation {
+                    target,
+                    kind: OperationKind::SetEnabled(true),
+                    depends_on: vec![0],
+                    address_group: None,
+                },
+            ],
+            ..StateDiff::default()
+        };
+        let worker = async {
+            let Request::Apply(plan, response) = receiver.recv().await.unwrap() else {
+                panic!("expected apply request");
+            };
+            assert_eq!(plan, diff);
+            drop(response);
+        };
+        let (report, ()) = futures_util::future::join(backend.apply(&diff), worker).await;
+        assert_eq!(
+            (
+                report.succeeded.len(),
+                report.failed.len(),
+                report.skipped.len()
+            ),
+            (0, 0, 0),
+        );
+        assert!(!report.is_success());
+        assert_eq!(
+            report.request_error.unwrap().kind,
+            BackendErrorKind::OutcomeUnknown,
+        );
+    }
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!("netfyr-{}-{name}", std::process::id()));
