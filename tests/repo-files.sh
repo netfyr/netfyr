@@ -20,7 +20,7 @@ check() {
 }
 
 check README.md 'cargo build' "explain how to build"
-check LICENSE 'Permission is hereby granted' "carry license terms"
+check LICENSE 'Version 2.0, January 2004' "carry Apache-2.0 license terms"
 check CHANGELOG.md '^## \[Unreleased\]' "have an Unreleased section"
 check CONTRIBUTING.md '# tags:' "document the test tag convention"
 

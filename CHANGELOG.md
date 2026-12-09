@@ -11,6 +11,9 @@ they name carry that history.
 
 ## [Unreleased]
 
+- License netfyr under Apache-2.0; earlier MIT grants remain available under
+  their original terms (meta/000-project-setup).
+
 - Query namespace-bound interface state and execute explicit Ethernet/veth MTU,
   administrative-state, and IPv4 operations with dry-run validation and
   per-operation failure reports (core/004-network-backend).
