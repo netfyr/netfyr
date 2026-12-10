@@ -12,5 +12,5 @@ members = [
 edition = "2024"
 rust-version = "1.85"
 version = "0.1.0"
-license = "MIT"
+license = "Apache-2.0"
 repository = "https://github.com/netfyr/netfyr"
