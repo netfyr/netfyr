@@ -17,7 +17,8 @@ def links(namespace):
 
 
 def addresses(namespace, device="a"):
-    return json.loads(ip(namespace, "-j", "-4", "addr", "show", "dev", device))[0]["addr_info"]
+    interfaces = json.loads(ip(namespace, "-j", "-4", "addr", "show", "dev", device))
+    return [address for interface in interfaces for address in interface.get("addr_info", [])]
 
 
 def cidrs(namespace, device="a"):

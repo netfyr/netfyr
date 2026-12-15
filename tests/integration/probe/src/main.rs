@@ -3,10 +3,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 use netfyr_backend::{
-    BackendError, FailedOperation, NetlinkBackend, NetworkBackend, OperationContext, PlannedStatus,
-    SkipReason,
+    ApplyReport, BackendError, FailedOperation, NetlinkBackend, NetworkBackend, OperationContext,
+    PlannedStatus, SkipReason,
 };
-use netfyr_engine::{Engine, EngineError, OperationOptions};
+use netfyr_engine::{Engine, EngineError, OperationOptions, PartialRequest};
 use netfyr_state::plan::{
     AddressGroupPrecondition, AddressObservation, Diagnostic, FieldChange, InterfaceId,
     Ipv4Address, Observation, Operation, OperationKind, StateDiff,
@@ -78,6 +78,19 @@ fn diagnostics_json(diagnostics: &[Diagnostic]) -> Vec<Json> {
             })
         })
         .collect()
+}
+
+fn apply_report_json(report: &ApplyReport) -> Json {
+    json!({
+        "success": report.is_success(),
+        "request_error": report.request_error.as_ref().map(error_json),
+        "succeeded": report.succeeded.iter().map(context_json).collect::<Vec<_>>(),
+        "failed": report.failed.iter().map(failed_json).collect::<Vec<_>>(),
+        "skipped": report.skipped.iter().map(|entry| json!({
+            "context": context_json(&entry.context), "reason": reason_name(&entry.reason),
+        })).collect::<Vec<_>>(),
+        "diagnostics": diagnostics_json(&report.diagnostics),
+    })
 }
 
 fn observation_json(observation: &Observation) -> Json {
@@ -284,7 +297,12 @@ fn selector(input: &Json) -> Match {
     }
 }
 
-async fn engine_request(input: &Json, engine: &Engine<'_>) -> Result<Json, String> {
+async fn engine_request(
+    input: &Json,
+    engine: &Engine<'_>,
+    backend: &NetlinkBackend,
+    saved_partial: &mut Option<(InterfaceId, StateDiff)>,
+) -> Result<Json, String> {
     let result = match string_field(input, "op")?.as_str() {
         "query" => engine.query(&selector(input)).await.map(|result| {
             let mut response = observation_json(&result.observation);
@@ -307,6 +325,52 @@ async fn engine_request(input: &Json, engine: &Engine<'_>) -> Result<Json, Strin
                     .await
                     .map(|report| report.render_json())
             }
+        }
+        op @ ("apply_partial" | "preview_partial") => {
+            *saved_partial = None;
+            let options = OperationOptions {
+                policy_roots: vec![PathBuf::from(string_field(input, "policy_root")?)],
+                ..OperationOptions::default()
+            };
+            let mut request = match PartialRequest::from_yaml(
+                string_field(input, "name")?,
+                &string_field(input, "yaml")?,
+                &options.policy,
+            ) {
+                Ok(request) => request,
+                Err(error) => return Ok(json!({"error": {"message": error.to_string()}})),
+            };
+            if let Some(priority) = input.get("priority") {
+                let priority = priority.as_i64().ok_or("expected an integer priority")?;
+                request = request
+                    .with_priority(i32::try_from(priority).map_err(|_| "priority exceeds i32")?);
+            }
+            if op == "apply_partial" {
+                engine
+                    .apply_partial(&request, &options)
+                    .await
+                    .map(|report| report.render_json())
+            } else {
+                engine
+                    .preview_partial(&request, &options)
+                    .await
+                    .map(|report| {
+                        *saved_partial = report
+                            .plan
+                            .partial_target()
+                            .map(|target| (target.clone(), report.plan.diff().clone()));
+                        report.render_json()
+                    })
+            }
+        }
+        // Exercise execution of the actual previewed diff after the fixture changes the kernel.
+        "execute_saved_partial" => {
+            let (target, diff) = saved_partial
+                .take()
+                .ok_or("preview a partial request first")?;
+            return Ok(apply_report_json(
+                &backend.apply_partial(&target, &diff).await,
+            ));
         }
         _ => return Err("unknown engine probe command".to_owned()),
     };
@@ -361,17 +425,7 @@ async fn request(
         },
         "apply" => {
             let diff = plan(input, &cache[index])?;
-            let report = backend.apply(&diff).await;
-            Ok(json!({
-                "success": report.is_success(),
-                "request_error": report.request_error.as_ref().map(error_json),
-                "succeeded": report.succeeded.iter().map(context_json).collect::<Vec<_>>(),
-                "failed": report.failed.iter().map(failed_json).collect::<Vec<_>>(),
-                "skipped": report.skipped.iter().map(|entry| json!({
-                    "context": context_json(&entry.context), "reason": reason_name(&entry.reason),
-                })).collect::<Vec<_>>(),
-                "diagnostics": diagnostics_json(&report.diagnostics),
-            }))
+            Ok(apply_report_json(&backend.apply(&diff).await))
         }
         "dry_run" => {
             let diff = plan(input, &cache[index])?;
@@ -411,6 +465,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1).peekable();
     let engine = args.next_if(|arg| arg == "--engine-current").is_some();
     let backends = if engine {
+        let observe_mtu_topology = args
+            .next_if(|arg| arg == "--observe-mtu-topology")
+            .is_some();
         let path = args.next().ok_or("pass the disposable namespace path")?;
         if args.next().is_some() {
             return Err("engine mode requires exactly one namespace path".into());
@@ -420,7 +477,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if (own.dev(), own.ino()) != (target.dev(), target.ino()) {
             return Err(format!("engine probe must start in {path}").into());
         }
-        vec![NetlinkBackend::current()?]
+        let backend = if observe_mtu_topology {
+            NetlinkBackend::current_with_mtu_topology()?
+        } else {
+            NetlinkBackend::current()?
+        };
+        vec![backend]
     } else {
         args.map(open_test_namespace)
             .collect::<Result<Vec<_>, _>>()?
@@ -429,6 +491,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("pass at least one namespace path".into());
     }
     let engine = engine.then(|| Engine::new(&backends[0]));
+    let mut saved_partial = None;
     let mut cache = vec![Observation::default(); backends.len()];
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -440,7 +503,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(input) => runtime
                 .block_on(async {
                     if let Some(engine) = &engine {
-                        engine_request(&input, engine).await
+                        engine_request(&input, engine, &backends[0], &mut saved_partial).await
                     } else {
                         request(&input, &backends, &mut cache).await
                     }
