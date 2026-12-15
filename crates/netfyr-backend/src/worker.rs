@@ -7,10 +7,13 @@ use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
 use netfyr_state::Match;
-use netfyr_state::plan::{NamespaceId, Observation, StateDiff};
+use netfyr_state::plan::{InterfaceId, NamespaceId, Observation, StateDiff};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::executor::{apply_plan, failed_report, preview_plan, preview_report};
+use crate::executor::{
+    apply_partial_plan, apply_plan, failed_report, preview_partial_plan, preview_plan,
+    preview_report,
+};
 use crate::linux::LinuxTransport;
 use crate::{
     ApplyReport, BackendError, BackendErrorKind, BackendFuture, DryRunReport, ETHERNET,
@@ -19,8 +22,12 @@ use crate::{
 
 enum Request {
     Query(Match, oneshot::Sender<Result<Observation, BackendError>>),
-    Apply(StateDiff, oneshot::Sender<ApplyReport>),
-    Preview(StateDiff, oneshot::Sender<DryRunReport>),
+    Apply(Option<InterfaceId>, StateDiff, oneshot::Sender<ApplyReport>),
+    Preview(
+        Option<InterfaceId>,
+        StateDiff,
+        oneshot::Sender<DryRunReport>,
+    ),
 }
 
 /// A handle to a worker whose sockets and ioctls belong to one retained netns.
@@ -191,14 +198,29 @@ impl NetlinkBackend {
                                     .and_then(|observation| filter_query(&selector, observation));
                                 let _ = response.send(result);
                             }
-                            Request::Apply(diff, response) => {
-                                let report =
-                                    apply_plan(&mut transport, &diff, &|| response.is_closed())
-                                        .await;
+                            Request::Apply(target, diff, response) => {
+                                let cancelled = || response.is_closed();
+                                let report = match target {
+                                    Some(target) => {
+                                        apply_partial_plan(
+                                            &mut transport,
+                                            &target,
+                                            &diff,
+                                            &cancelled,
+                                        )
+                                        .await
+                                    }
+                                    None => apply_plan(&mut transport, &diff, &cancelled).await,
+                                };
                                 let _ = response.send(report);
                             }
-                            Request::Preview(diff, response) => {
-                                let report = preview_plan(&mut transport, &diff).await;
+                            Request::Preview(target, diff, response) => {
+                                let report = match target {
+                                    Some(target) => {
+                                        preview_partial_plan(&mut transport, &target, &diff).await
+                                    }
+                                    None => preview_plan(&mut transport, &diff).await,
+                                };
                                 let _ = response.send(report);
                             }
                         }
@@ -221,6 +243,45 @@ impl NetlinkBackend {
     /// Open the calling thread's network namespace.
     pub fn current() -> Result<Self, BackendError> {
         Self::open("/proc/thread-self/ns/net")
+    }
+
+    async fn apply_diff(&self, target: Option<&InterfaceId>, diff: &StateDiff) -> ApplyReport {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .sender
+            .send(Request::Apply(target.cloned(), diff.clone(), tx))
+            .await
+            .is_err()
+        {
+            return failed_report(diff, disconnected());
+        }
+        rx.await.unwrap_or_else(|_| ApplyReport {
+            diagnostics: diff.diagnostics.clone(),
+            request_error: Some(BackendError::new(
+                BackendErrorKind::OutcomeUnknown,
+                "namespace worker stopped before reporting apply outcomes",
+            )),
+            ..ApplyReport::default()
+        })
+    }
+
+    async fn preview_diff(&self, target: Option<&InterfaceId>, diff: &StateDiff) -> DryRunReport {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .sender
+            .send(Request::Preview(target.cloned(), diff.clone(), tx))
+            .await
+            .is_err()
+        {
+            return preview_report(diff, failed_report(diff, disconnected()));
+        }
+        rx.await.unwrap_or_else(|_| {
+            let error = BackendError::new(
+                BackendErrorKind::Internal,
+                "namespace worker stopped before reporting dry-run validation",
+            );
+            preview_report(diff, failed_report(diff, error))
+        })
     }
 }
 
@@ -248,46 +309,27 @@ impl NetworkBackend for NetlinkBackend {
     }
 
     fn apply<'a>(&'a self, diff: &'a StateDiff) -> BackendFuture<'a, ApplyReport> {
-        Box::pin(async move {
-            let (tx, rx) = oneshot::channel();
-            if self
-                .sender
-                .send(Request::Apply(diff.clone(), tx))
-                .await
-                .is_err()
-            {
-                return failed_report(diff, disconnected());
-            }
-            rx.await.unwrap_or_else(|_| ApplyReport {
-                diagnostics: diff.diagnostics.clone(),
-                request_error: Some(BackendError::new(
-                    BackendErrorKind::OutcomeUnknown,
-                    "namespace worker stopped before reporting apply outcomes",
-                )),
-                ..ApplyReport::default()
-            })
-        })
+        Box::pin(self.apply_diff(None, diff))
     }
 
     fn dry_run<'a>(&'a self, diff: &'a StateDiff) -> BackendFuture<'a, DryRunReport> {
-        Box::pin(async move {
-            let (tx, rx) = oneshot::channel();
-            if self
-                .sender
-                .send(Request::Preview(diff.clone(), tx))
-                .await
-                .is_err()
-            {
-                return preview_report(diff, failed_report(diff, disconnected()));
-            }
-            rx.await.unwrap_or_else(|_| {
-                let error = BackendError::new(
-                    BackendErrorKind::Internal,
-                    "namespace worker stopped before reporting dry-run validation",
-                );
-                preview_report(diff, failed_report(diff, error))
-            })
-        })
+        Box::pin(self.preview_diff(None, diff))
+    }
+
+    fn apply_partial<'a>(
+        &'a self,
+        target: &'a InterfaceId,
+        diff: &'a StateDiff,
+    ) -> BackendFuture<'a, ApplyReport> {
+        Box::pin(self.apply_diff(Some(target), diff))
+    }
+
+    fn dry_run_partial<'a>(
+        &'a self,
+        target: &'a InterfaceId,
+        diff: &'a StateDiff,
+    ) -> BackendFuture<'a, DryRunReport> {
+        Box::pin(self.preview_diff(Some(target), diff))
     }
 }
 
@@ -353,7 +395,7 @@ mod tests {
             ..StateDiff::default()
         };
         let worker = async {
-            let Request::Apply(plan, response) = receiver.recv().await.unwrap() else {
+            let Request::Apply(None, plan, response) = receiver.recv().await.unwrap() else {
                 panic!("expected apply request");
             };
             assert_eq!(plan, diff);

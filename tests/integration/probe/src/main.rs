@@ -63,6 +63,7 @@ fn reason_name(reason: &SkipReason) -> &'static str {
     match reason {
         SkipReason::AlreadySatisfied => "AlreadySatisfied",
         SkipReason::ReadOnly => "ReadOnly",
+        SkipReason::PreflightFailed => "PreflightFailed",
         SkipReason::DependencyFailed { .. } => "DependencyFailed",
     }
 }
