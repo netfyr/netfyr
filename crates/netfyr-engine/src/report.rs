@@ -197,16 +197,19 @@ impl Report<'_> {
                 .push((*context, *outcome));
         }
         for diagnostic in &self.plan.diagnostics {
-            match diagnostic {
-                ReconcileDiagnostic::ValueConflict(conflict) => devices
-                    .entry(device_key(&conflict.target))
-                    .or_insert_with(|| DeviceReport::new(&conflict.target))
-                    .reconcile_diagnostics
-                    .push(diagnostic),
+            let target = match diagnostic {
+                ReconcileDiagnostic::ValueConflict(conflict) => &conflict.target,
+                ReconcileDiagnostic::RetainedIpv4Address { target, .. } => target,
                 ReconcileDiagnostic::UnmatchedPolicy(_) => {
                     append_reconcile_diagnostic(&mut text, "", diagnostic);
+                    continue;
                 }
-            }
+            };
+            devices
+                .entry(device_key(target))
+                .or_insert_with(|| DeviceReport::new(target))
+                .reconcile_diagnostics
+                .push(diagnostic);
         }
         for (source, diagnostics) in [
             ("Query", self.query_diagnostics),

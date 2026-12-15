@@ -38,10 +38,10 @@ fn specificity(match_spec: &Match) -> u8 {
 }
 
 pub(super) fn bind<'a>(
-    contributions: &'a [Contribution],
+    contributions: impl IntoIterator<Item = &'a Contribution>,
     observation: &'a Observation,
 ) -> Binding<'a> {
-    let mut ordered: Vec<_> = contributions.iter().collect();
+    let mut ordered: Vec<_> = contributions.into_iter().collect();
     // FR-003: explicit priority first, higher first; equal priorities
     // compare the most specific selector field, then the policy name in
     // bytewise lexical order, then a stable contribution key.

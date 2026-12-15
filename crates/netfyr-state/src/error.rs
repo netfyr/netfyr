@@ -56,11 +56,13 @@ pub enum Error {
         /// The index of the offending state in the input list.
         state_index: usize,
     },
-    /// A YAML scalar with no [`crate::Value`] variant (a float or null).
+    /// A YAML scalar with no suitable [`crate::Value`] variant.
     UnsupportedScalar {
         /// A short description of the value's kind.
         kind: String,
     },
+    /// A native YAML field or list item was null.
+    NullField { path: String },
     /// Apply path: a state with an empty match lacks the field the match
     /// strategy needs.
     NoMatchField {
@@ -131,6 +133,7 @@ impl fmt::Display for Error {
                 f,
                 "unsupported YAML value of type {kind}; quote the value to store it as a string"
             ),
+            Error::NullField { path } => write!(f, "field '{path}' cannot be null"),
             Error::NoMatchField { field, state_index } => write!(
                 f,
                 "state at index {state_index} has no '{field}' field, which is needed to \
