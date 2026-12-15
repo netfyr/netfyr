@@ -179,6 +179,13 @@ impl Report<'_> {
             (false, _) => "failed",
         };
         let mut text = format!("{} {status}\n", self.title);
+        if let Some(update) = self.plan.partial_update() {
+            let _ = writeln!(
+                text,
+                "Partial request {:?} on {}",
+                update.name, update.target.name
+            );
+        }
         if let Some(error) = self.request_error {
             let _ = writeln!(text, "Backend request error: {error}");
         }
@@ -197,16 +204,19 @@ impl Report<'_> {
                 .push((*context, *outcome));
         }
         for diagnostic in &self.plan.diagnostics {
-            match diagnostic {
-                ReconcileDiagnostic::ValueConflict(conflict) => devices
-                    .entry(device_key(&conflict.target))
-                    .or_insert_with(|| DeviceReport::new(&conflict.target))
-                    .reconcile_diagnostics
-                    .push(diagnostic),
+            let target = match diagnostic {
+                ReconcileDiagnostic::ValueConflict(conflict) => &conflict.target,
+                ReconcileDiagnostic::RetainedIpv4Address { target, .. } => target,
                 ReconcileDiagnostic::UnmatchedPolicy(_) => {
                     append_reconcile_diagnostic(&mut text, "", diagnostic);
+                    continue;
                 }
-            }
+            };
+            devices
+                .entry(device_key(target))
+                .or_insert_with(|| DeviceReport::new(target))
+                .reconcile_diagnostics
+                .push(diagnostic);
         }
         for (source, diagnostics) in [
             ("Query", self.query_diagnostics),
@@ -282,7 +292,7 @@ impl Report<'_> {
 
     fn render_json(&self) -> Json {
         let plan = netfyr_reconcile::render_json(self.plan);
-        json!({
+        let mut report = json!({
             "schema_version": 1,
             "operation": self.title.to_ascii_lowercase(),
             "success": self.success,
@@ -308,7 +318,11 @@ impl Report<'_> {
                 "key": warning.key,
                 "known_read_only": warning.known_read_only,
             })).collect::<Vec<_>>(),
-        })
+        });
+        if let Some(update) = plan.get("partial_update") {
+            report["partial_update"] = update.clone();
+        }
+        report
     }
 }
 
@@ -418,6 +432,7 @@ fn skip_name(reason: &SkipReason) -> &'static str {
     match reason {
         SkipReason::AlreadySatisfied => "already-satisfied",
         SkipReason::ReadOnly => "read-only",
+        SkipReason::PreflightFailed => "preflight-failed",
         SkipReason::DependencyFailed { .. } => "dependency-failed",
     }
 }

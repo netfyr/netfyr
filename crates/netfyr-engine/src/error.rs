@@ -34,6 +34,15 @@ impl fmt::Display for DynamicProvider {
 #[derive(Debug)]
 pub enum EngineError {
     PolicyLoad(PolicyLoadError),
+    PartialNameCollision {
+        name: String,
+        warnings: Vec<Warning>,
+    },
+    PartialAdminState {
+        target: String,
+        observation: Box<Observation>,
+        warnings: Vec<Warning>,
+    },
     PolicyProduction {
         policy: String,
         source: PolicyError,
@@ -80,6 +89,8 @@ impl EngineError {
     pub fn warnings(&self) -> &[Warning] {
         match self {
             Self::PolicyProduction { warnings, .. }
+            | Self::PartialNameCollision { warnings, .. }
+            | Self::PartialAdminState { warnings, .. }
             | Self::DynamicProvider { warnings, .. }
             | Self::Reconciliation { warnings, .. }
             | Self::CurrentNamespace { warnings, .. }
@@ -95,9 +106,9 @@ impl EngineError {
     /// The pre-execution observation, if the backend query succeeded.
     pub fn observation(&self) -> Option<&Observation> {
         match self {
-            Self::Reconciliation { observation, .. } | Self::QueryRendering { observation, .. } => {
-                Some(observation)
-            }
+            Self::Reconciliation { observation, .. }
+            | Self::QueryRendering { observation, .. }
+            | Self::PartialAdminState { observation, .. } => Some(observation),
             Self::BackendApply(report) => Some(&report.observation),
             Self::BackendDryRun(report) => Some(&report.observation),
             _ => None,
@@ -109,6 +120,16 @@ impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PolicyLoad(error) => write!(f, "could not load policies: {error}"),
+            Self::PartialNameCollision { name, .. } => {
+                write!(
+                    f,
+                    "partial request {name:?} matches the name of a selected policy"
+                )
+            }
+            Self::PartialAdminState { target, .. } => write!(
+                f,
+                "The query input's 'enabled' field differs from the current administrative state of {target}"
+            ),
             Self::PolicyProduction { policy, source, .. } => {
                 write!(f, "could not produce policy {policy:?}: {source}")
             }
@@ -172,6 +193,8 @@ impl std::error::Error for EngineError {
                 .map(|error| error as _),
             Self::QueryRendering { source, .. } => Some(source),
             Self::DynamicProvider { .. }
+            | Self::PartialNameCollision { .. }
+            | Self::PartialAdminState { .. }
             | Self::NamespaceMismatch { .. }
             | Self::UnexpectedContributionSource { .. } => None,
         }

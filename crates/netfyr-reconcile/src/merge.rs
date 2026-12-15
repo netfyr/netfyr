@@ -22,12 +22,8 @@ use indexmap::IndexMap;
 use netfyr_state::Value;
 use netfyr_state::plan::InterfaceId;
 
-use crate::address::address_identity;
+use crate::address::{ADDRESS_PATH, address_identity};
 use crate::{CompetingValue, ConflictIdentity, Contribution, ValueConflict};
-
-/// The address field's path; its list elements merge by address identity
-/// rather than structural equality.
-const ADDRESS_PATH: &str = "ipv4.addresses";
 
 /// The effective desired state of one bound device, with provenance.
 pub(super) struct Merged {

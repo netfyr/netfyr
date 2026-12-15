@@ -10,7 +10,7 @@ use netfyr_state::{Source, Value};
 
 use crate::{Contribution, ReconcileError};
 
-const ADDRESS_PATH: &str = "ipv4.addresses";
+pub(super) const ADDRESS_PATH: &str = "ipv4.addresses";
 
 // Linux `IFA_F_*` bits that re-adding an address restores: primary or
 // secondary status follows the rebuilt order, and the lifetimes `AddIpv4`
@@ -47,6 +47,7 @@ pub(super) fn plan_addresses(
     device: &DeviceObservation,
     desired: &Value,
     source: Source,
+    partial_update: bool,
 ) -> Result<(FieldChange, Vec<Operation>), ReconcileError> {
     let desired = parse_desired(desired, &device.identity)?;
     let observed = &device.addresses;
@@ -80,19 +81,49 @@ pub(super) fn plan_addresses(
     let mut group_keys = BTreeSet::new();
     group_keys.extend(observed_groups.keys().copied());
     group_keys.extend(desired_groups.keys().copied());
-    let mut operations = Vec::new();
+    let mut group_plans = Vec::new();
     for group in group_keys {
-        let current = observed_groups.get(&group).cloned().unwrap_or_default();
-        let wanted = desired_groups.get(&group).cloned().unwrap_or_default();
-        let offset = operations.len();
-        operations.extend(plan_group(
+        let current = observed_groups
+            .get(&group)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let wanted = desired_groups
+            .get(&group)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        group_plans.push(plan_group(
             &device.identity,
             group,
-            &current,
-            &wanted,
+            current,
+            wanted,
             device.observed_at,
-            offset,
+            partial_update,
         )?);
+    }
+    if partial_update {
+        // Add addresses in independent groups before removing addresses
+        // elsewhere. This can keep the interface from briefly losing its
+        // last IPv4 address and disabling routes.
+        group_plans.sort_by_key(|plan| {
+            let adds_address = plan
+                .iter()
+                .any(|op| matches!(op.kind, OperationKind::AddIpv4(_)));
+            let removes_address = plan
+                .iter()
+                .any(|op| matches!(op.kind, OperationKind::RemoveIpv4(_)));
+            !adds_address || removes_address
+        });
+    }
+    let mut operations = Vec::new();
+    for group in group_plans {
+        let offset = operations.len();
+        operations.extend(group.into_iter().map(|mut operation| {
+            operation
+                .depends_on
+                .iter_mut()
+                .for_each(|dependency| *dependency += offset);
+            operation
+        }));
     }
     Ok((address_change(device, &desired, source), operations))
 }
@@ -200,7 +231,7 @@ fn plan_group(
     observed: &[AddressObservation],
     desired: &[Ipv4Address],
     observed_at: std::time::Instant,
-    offset: usize,
+    partial_update: bool,
 ) -> Result<Vec<Operation>, ReconcileError> {
     if observed.len() == desired.len()
         && observed
@@ -231,7 +262,6 @@ fn plan_group(
         survivor.is_some() || last_survivor.is_none_or(|last| index > last)
     });
     let rebuild = !same_primary || !ordered || !additions_are_suffix;
-    let mut kinds = Vec::new();
     if rebuild {
         let dropped: Vec<_> = survivor_positions
             .iter()
@@ -255,21 +285,29 @@ fn plan_group(
                 ),
             });
         }
-        kinds.extend(
-            observed
-                .iter()
-                .map(|entry| OperationKind::RemoveIpv4(entry.address.clone())),
-        );
+    }
+    let mut removals: Vec<_> = observed
+        .iter()
+        .filter(|actual| {
+            rebuild
+                || !desired
+                    .iter()
+                    .any(|expected| actual.address.same_identity(expected))
+        })
+        .collect();
+    if partial_update {
+        // Deleting a primary with secondaries present can delete or promote
+        // them depending on promote_secondaries. Remove them explicitly
+        // before the primary so partial plans are the same under both settings.
+        removals.sort_by_key(|entry| entry.flags & IFA_F_SECONDARY == 0);
+    }
+    let mut kinds: Vec<_> = removals
+        .into_iter()
+        .map(|entry| OperationKind::RemoveIpv4(entry.address.clone()))
+        .collect();
+    if rebuild {
         kinds.extend(desired.iter().cloned().map(OperationKind::AddIpv4));
     } else {
-        for actual in observed {
-            if !desired
-                .iter()
-                .any(|expected| actual.address.same_identity(expected))
-            {
-                kinds.push(OperationKind::RemoveIpv4(actual.address.clone()));
-            }
-        }
         for (desired, survivor) in desired.iter().zip(survivors) {
             match survivor {
                 Some(index) if observed[index].address.lifetimes() != desired.lifetimes() => {
@@ -289,7 +327,7 @@ fn plan_group(
             depends_on: if index == 0 {
                 Vec::new()
             } else {
-                vec![offset + index - 1]
+                vec![index - 1]
             },
             address_group: (index == 0).then(|| AddressGroupPrecondition {
                 addresses: observed.to_vec(),

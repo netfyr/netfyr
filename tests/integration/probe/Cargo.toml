@@ -12,6 +12,9 @@ repository.workspace = true
 name = "backend-probe"
 path = "src/main.rs"
 
+[features]
+mtu-topology-bpf = ["netfyr-backend/mtu-topology-bpf"]
+
 [dependencies]
 netfyr-backend = { path = "../../../crates/netfyr-backend" }
 netfyr-engine = { path = "../../../crates/netfyr-engine" }

@@ -1,7 +1,7 @@
 use std::fmt;
 
-use netfyr_state::IndexedValidationError;
-use netfyr_state::plan::InterfaceId;
+use netfyr_state::plan::{FieldChange, InterfaceId};
+use netfyr_state::{IndexedValidationError, Match};
 
 use crate::ValueConflict;
 
@@ -27,6 +27,16 @@ pub enum ReconcileError {
         message: String,
     },
     ValueConflicts(Vec<ValueConflict>),
+    UnsupportedPartialFields(Vec<String>),
+    PartialTargetCount {
+        selector: Box<Match>,
+        matches: Vec<InterfaceId>,
+    },
+    UnsupportedPartialTarget(Box<InterfaceId>),
+    UnrelatedChanges {
+        changes: Vec<FieldChange>,
+        conflicts: Vec<ValueConflict>,
+    },
 }
 
 impl fmt::Display for ReconcileError {
@@ -49,6 +59,36 @@ impl fmt::Display for ReconcileError {
                 write!(f, "contribution {key}: invalid IPv4 address: {message}")
             }
             Self::ValueConflicts(conflicts) => write!(f, "{} value conflict(s)", conflicts.len()),
+            Self::UnsupportedPartialFields(fields) => {
+                write!(f, "partial updates do not support {}", fields.join(", "))
+            }
+            Self::PartialTargetCount { selector, matches } => {
+                write!(
+                    f,
+                    "partial update selector {selector} must match one interface. It matched {}",
+                    matches.len(),
+                )?;
+                if !matches.is_empty() {
+                    let names: Vec<_> = matches.iter().map(|target| target.name.as_str()).collect();
+                    write!(f, " ({})", names.join(", "))?;
+                }
+                Ok(())
+            }
+            Self::UnsupportedPartialTarget(target) => write!(
+                f,
+                "{} has type {}. Partial updates require physical Ethernet or veth",
+                target.name, target.device_type,
+            ),
+            Self::UnrelatedChanges { changes, .. } => {
+                f.write_str("reconciliation would also change")?;
+                for (index, change) in changes.iter().enumerate() {
+                    if index != 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, " {} {}", change.target.name, change.field)?;
+                }
+                Ok(())
+            }
         }
     }
 }

@@ -5,7 +5,7 @@ use indexmap::IndexMap;
 use netfyr_backend::{BackendError, BackendFuture, DryRunReport, NetworkBackend};
 use netfyr_reconcile::{
     ConflictIdentity, ConflictPolicy, Contribution, Diagnostic, MergeOptions, ReconcileError,
-    reconcile, render_json, render_text,
+    reconcile, reconcile_partial, render_json, render_text,
 };
 use netfyr_state::plan::{
     AddressObservation, DeviceObservation, InterfaceId, Ipv4Address, NamespaceId, Observation,
@@ -1669,4 +1669,366 @@ async fn reconciliation_output_passes_directly_to_backend_dry_run() {
     .unwrap();
     let report = DryRunBackend.dry_run(plan.diff()).await;
     assert_eq!(report.changes, plan.diff().changes);
+}
+
+fn partial(
+    stored: &[Contribution],
+    request: &Contribution,
+    observed: &Observation,
+) -> Result<netfyr_reconcile::ReconcilePlan, ReconcileError> {
+    reconcile_partial(
+        stored,
+        request,
+        observed,
+        &SchemaRegistry::new(),
+        &MergeOptions::default(),
+    )
+}
+
+fn observed_address(ip: Ipv4Addr) -> AddressObservation {
+    AddressObservation {
+        address: Ipv4Address {
+            ip,
+            prefix_len: 24,
+            valid_lft: None,
+            preferred_lft: None,
+        },
+        flags: 0x80,
+        scope: 0,
+        peer: None,
+    }
+}
+
+#[test]
+fn partial_selector_requires_one_supported_observed_target_even_on_noop() {
+    let mut request = contribution(IndexMap::new());
+    let empty = observation_of(Vec::new());
+    assert!(matches!(
+        partial(&[], &request, &empty),
+        Err(ReconcileError::PartialTargetCount { matches, .. }) if matches.is_empty()
+    ));
+
+    request.match_spec.name = None;
+    request.match_spec.driver = Some("ixgbe".into());
+    let observed = observation_of(vec![
+        device_observation("eth1", 8, Vec::new(), true),
+        device_observation("eth0", 7, Vec::new(), true),
+    ]);
+    assert!(matches!(
+        partial(&[], &request, &observed),
+        Err(ReconcileError::PartialTargetCount { matches, .. })
+            if matches.iter().map(|target| target.name.as_str()).eq(["eth0", "eth1"])
+    ));
+
+    let mut bridge = device_observation("br0", 9, Vec::new(), false);
+    bridge.identity.device_type = "bridge".into();
+    bridge.state.device_type = "bridge".into();
+    bridge.state.match_spec.r#type = Some("bridge".into());
+    assert!(matches!(
+        partial(&[], &request, &observation_of(vec![bridge])),
+        Err(ReconcileError::UnsupportedPartialTarget(target)) if target.name == "br0"
+    ));
+}
+
+#[test]
+fn partial_mtu_preserves_omitted_addresses_and_empty_ipv4_map() {
+    let observed = observation(vec![observed_address(Ipv4Addr::new(192, 0, 2, 10))], false);
+    let mut request = contribution(IndexMap::from([("mtu".into(), Value::U64(1400))]));
+    let omitted = partial(&[], &request, &observed).unwrap();
+    assert!(matches!(
+        omitted.diff().operations.as_slice(),
+        [operation] if operation.kind == OperationKind::SetMtu(1400)
+    ));
+    assert_eq!(omitted.partial_target(), Some(&interface()));
+    request
+        .fields
+        .insert("ipv4".into(), Value::Map(IndexMap::new()));
+    let empty_map = partial(&[], &request, &observed).unwrap();
+    assert_eq!(empty_map.diff(), omitted.diff());
+    assert_eq!(
+        render_json(&empty_map)["partial_update"]["fields"]["ipv4"],
+        serde_json::json!({}),
+    );
+}
+
+#[test]
+fn partial_empty_list_explains_each_retained_address_without_operations() {
+    let (first, second) = (
+        Ipv4Addr::new(192, 0, 2, 10),
+        Ipv4Addr::new(198, 51, 100, 10),
+    );
+    let mut request = contribution(address_fields(Vec::new()));
+    request.priority = 200;
+    let stored = [
+        ("first", vec![address(first, None, None)]),
+        (
+            "second",
+            vec![address(first, None, None), address(second, None, None)],
+        ),
+    ]
+    .map(|(name, addresses)| {
+        Contribution::new(
+            name,
+            name,
+            Source::Static {
+                policy: name.into(),
+            },
+            "ethernet",
+            request.match_spec.clone(),
+            address_fields(addresses),
+            100,
+        )
+    });
+    let observed = observation(
+        vec![observed_address(first), observed_address(second)],
+        true,
+    );
+    let plan = reconcile_partial(
+        &stored,
+        &request,
+        &observed,
+        &SchemaRegistry::new(),
+        &MergeOptions {
+            conflict_policy: ConflictPolicy::Reject,
+        },
+    )
+    .unwrap();
+    assert!(plan.diff().operations.is_empty());
+    assert_eq!(
+        render_json(&plan)["diagnostics"],
+        serde_json::json!([
+            {
+                "kind": "retained-ipv4-address",
+                "interface": {"namespace": {"device": 1, "inode": 2}, "index": 7, "generation": 3, "name": "eth0"},
+                "address": "192.0.2.10/24",
+                "source": "first",
+            },
+            {
+                "kind": "retained-ipv4-address",
+                "interface": {"namespace": {"device": 1, "inode": 2}, "index": 7, "generation": 3, "name": "eth0"},
+                "address": "198.51.100.10/24",
+                "source": "second",
+            },
+        ])
+    );
+    assert!(
+        render_text(&plan)
+            .contains("eth0 retains 192.0.2.10/24 in its desired IPv4 list from first")
+    );
+}
+
+#[test]
+fn partial_rejects_drift_on_omitted_fields_and_other_targets() {
+    let request = contribution(IndexMap::from([("mtu".into(), Value::U64(1400))]));
+    let other_mtu = Contribution::new(
+        "other",
+        "other",
+        Source::Static {
+            policy: "other".into(),
+        },
+        "ethernet",
+        Match {
+            name: Some("eth1".into()),
+            ..Match::default()
+        },
+        IndexMap::from([("mtu".into(), Value::U64(1400))]),
+        100,
+    );
+    let mut same_device = other_mtu.clone();
+    same_device.policy = "uplink".into();
+    same_device.key = "uplink".into();
+    same_device.source = Source::Static {
+        policy: "uplink".into(),
+    };
+    same_device.match_spec = request.match_spec.clone();
+    same_device.fields = address_fields(vec![]);
+    let observed = observation_of(vec![
+        device_observation(
+            "eth0",
+            7,
+            vec![observed_address(Ipv4Addr::new(192, 0, 2, 10))],
+            true,
+        ),
+        device_observation("eth1", 8, Vec::new(), true),
+    ]);
+    let error = partial(&[other_mtu, same_device], &request, &observed).unwrap_err();
+    assert!(matches!(
+        &error,
+        ReconcileError::UnrelatedChanges { changes, conflicts }
+            if conflicts.is_empty() && changes.iter().map(|change| (change.target.name.as_str(), change.field.as_str())).eq([
+                ("eth0", "ipv4.addresses"), ("eth1", "mtu"),
+            ])
+    ));
+    assert!(error.to_string().contains("eth0 ipv4.addresses, eth1 mtu"));
+}
+
+#[test]
+fn partial_combined_clear_depends_on_mtu() {
+    let ip = Ipv4Addr::new(192, 0, 2, 10);
+    let mut request = contribution(address_fields(Vec::new()));
+    request.fields.insert("mtu".into(), Value::U64(1400));
+    let plan = partial(
+        &[],
+        &request,
+        &observation(vec![observed_address(ip)], true),
+    )
+    .unwrap();
+    assert!(matches!(
+        plan.diff().operations.as_slice(),
+        [mtu, remove]
+            if mtu.kind == OperationKind::SetMtu(1400) && remove.depends_on == [0]
+                && matches!(&remove.kind, OperationKind::RemoveIpv4(address) if address.ip == ip)
+    ));
+}
+
+#[test]
+fn partial_removes_secondaries_before_primary_and_readds_in_desired_order() {
+    let primary = Ipv4Addr::new(192, 0, 2, 10);
+    let first_secondary = Ipv4Addr::new(192, 0, 2, 12);
+    let second_secondary = Ipv4Addr::new(192, 0, 2, 11);
+    let unrelated = Ipv4Addr::new(198, 51, 100, 10);
+    let mut first = observed_address(first_secondary);
+    let mut second = observed_address(second_secondary);
+    first.flags |= 0x01;
+    second.flags |= 0x01;
+    let group = vec![observed_address(primary), first, second];
+    let observed = observation(
+        [
+            vec![group[0].clone(), observed_address(unrelated)],
+            group[1..].to_vec(),
+        ]
+        .concat(),
+        true,
+    );
+
+    // Both a group clear and a rebuild delete every observed secondary
+    // before deleting the primary. Neither deletion nor promotion of
+    // secondaries by the kernel can affect that primary removal.
+    for survivors in [vec![], vec![second_secondary, first_secondary]] {
+        let request = contribution(address_fields(
+            [unrelated]
+                .into_iter()
+                .chain(survivors.iter().copied())
+                .map(|ip| address(ip, None, None))
+                .collect(),
+        ));
+        let plan = partial(&[], &request, &observed).unwrap();
+        let operations = &plan.diff().operations;
+        assert_eq!(operations.len(), 3 + survivors.len());
+        for (operation, ip) in operations
+            .iter()
+            .zip([first_secondary, second_secondary, primary])
+        {
+            assert!(
+                matches!(&operation.kind, OperationKind::RemoveIpv4(address) if address.ip == ip)
+            );
+        }
+        for (operation, ip) in operations[3..].iter().zip(survivors) {
+            assert!(matches!(&operation.kind, OperationKind::AddIpv4(address) if address.ip == ip));
+        }
+        assert_eq!(
+            operations[0].address_group.as_ref().unwrap().addresses,
+            group
+        );
+        assert!(operations[0].depends_on.is_empty());
+        for (index, operation) in operations.iter().enumerate().skip(1) {
+            assert_eq!(operation.depends_on, [index - 1]);
+            assert!(operation.address_group.is_none());
+        }
+
+        let full = reconcile(
+            &[request],
+            &observed,
+            &SchemaRegistry::new(),
+            &MergeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(full.diff().operations.len(), operations.len());
+        for (operation, ip) in
+            full.diff()
+                .operations
+                .iter()
+                .zip([primary, first_secondary, second_secondary])
+        {
+            assert!(
+                matches!(&operation.kind, OperationKind::RemoveIpv4(address) if address.ip == ip)
+            );
+        }
+    }
+}
+
+#[test]
+fn partial_adds_independent_groups_before_removing_the_only_existing_address() {
+    let old = Ipv4Addr::new(192, 0, 2, 129);
+    let secondary = Ipv4Addr::new(192, 0, 2, 130);
+    let separate = Ipv4Addr::new(198, 51, 100, 10);
+    let separate_secondary = Ipv4Addr::new(198, 51, 100, 11);
+    let desired = address_fields(vec![
+        address_with_ip(Value::IpNetwork((old.into(), 25)), None, None),
+        address(separate, None, None),
+        address_with_ip(Value::IpNetwork((secondary.into(), 25)), None, None),
+        address(separate_secondary, None, None),
+    ]);
+    let request = contribution(desired);
+    let address_before = observed_address(old);
+    let observed = observation(vec![address_before.clone()], true);
+    let plan = partial(&[], &request, &observed).unwrap();
+    let operations = &plan.diff().operations;
+    assert_eq!(operations.len(), 5);
+    for (operation, (ip, prefix_len)) in operations.iter().zip([
+        (old, 25),
+        (secondary, 25),
+        (separate, 24),
+        (separate_secondary, 24),
+    ]) {
+        assert!(matches!(&operation.kind, OperationKind::AddIpv4(address)
+            if address.ip == ip && address.prefix_len == prefix_len));
+    }
+    assert!(
+        matches!(&operations[4].kind, OperationKind::RemoveIpv4(address)
+        if address.ip == old && address.prefix_len == 24)
+    );
+    assert!(
+        operations[0]
+            .address_group
+            .as_ref()
+            .unwrap()
+            .addresses
+            .is_empty()
+    );
+    assert!(operations[1].address_group.is_none());
+    assert!(
+        operations[2]
+            .address_group
+            .as_ref()
+            .unwrap()
+            .addresses
+            .is_empty()
+    );
+    assert_eq!(
+        operations[4].address_group.as_ref().unwrap().addresses,
+        [address_before]
+    );
+    assert_eq!(
+        operations
+            .iter()
+            .map(|op| op.depends_on.as_slice())
+            .collect::<Vec<_>>(),
+        [&[][..], &[0][..], &[][..], &[2][..], &[][..]],
+    );
+
+    let full = reconcile(
+        &[request],
+        &observed,
+        &SchemaRegistry::new(),
+        &MergeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(full.diff().operations[0], operations[4]);
+    assert_eq!(full.diff().operations[1], operations[0]);
+    assert_eq!(full.diff().operations[2].kind, operations[1].kind);
+    assert_eq!(full.diff().operations[2].depends_on, [1]);
+    assert_eq!(full.diff().operations[3], operations[2]);
+    assert_eq!(full.diff().operations[4].kind, operations[3].kind);
+    assert_eq!(full.diff().operations[4].depends_on, [3]);
 }

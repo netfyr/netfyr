@@ -207,6 +207,9 @@ fn mapping_to_state(m: &serde_yaml::Mapping, registry: &SchemaRegistry) -> Resul
             "match" => match_spec = parse_match(value)?,
             "kind" => parse_kind(value)?,
             "type" => {
+                if matches!(value, serde_yaml::Value::Null) {
+                    return Err(Error::NullField { path: key });
+                }
                 device_type = value
                     .as_str()
                     .ok_or_else(|| Error::UnsupportedScalar {
@@ -219,7 +222,8 @@ fn mapping_to_state(m: &serde_yaml::Mapping, registry: &SchemaRegistry) -> Resul
             _ => {
                 fields.insert(
                     key.clone(),
-                    value_to_model(value, registry.top_level_schema(&key))?,
+                    value_to_model(value, registry.top_level_schema(&key))
+                        .map_err(|error| at_field(error, &key))?,
                 );
             }
         }
@@ -301,8 +305,8 @@ fn parse_match(value: &serde_yaml::Value) -> Result<Match, Error> {
 /// paths deliberately use no schema and never infer types from their text.
 fn value_to_model(v: &serde_yaml::Value, schema: Option<SchemaCursor<'_>>) -> Result<Value, Error> {
     match v {
-        serde_yaml::Value::Null => Err(Error::UnsupportedScalar {
-            kind: "null".to_string(),
+        serde_yaml::Value::Null => Err(Error::NullField {
+            path: String::new(),
         }),
         serde_yaml::Value::Bool(b) => Ok(Value::Bool(*b)),
         serde_yaml::Value::Number(n) => {
@@ -321,8 +325,11 @@ fn value_to_model(v: &serde_yaml::Value, schema: Option<SchemaCursor<'_>>) -> Re
         }
         serde_yaml::Value::Sequence(items) => {
             let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(value_to_model(item, schema.and_then(SchemaCursor::items))?);
+            for (index, item) in items.iter().enumerate() {
+                out.push(
+                    value_to_model(item, schema.and_then(SchemaCursor::items))
+                        .map_err(|error| at_field(error, &format!("[{index}]")))?,
+                );
             }
             Ok(Value::List(out))
         }
@@ -332,7 +339,8 @@ fn value_to_model(v: &serde_yaml::Value, schema: Option<SchemaCursor<'_>>) -> Re
                 let key = key_to_string(k)?;
                 out.insert(
                     key.clone(),
-                    value_to_model(item, schema.and_then(|node| node.property(&key)))?,
+                    value_to_model(item, schema.and_then(|node| node.property(&key)))
+                        .map_err(|error| at_field(error, &key))?,
                 );
             }
             Ok(Value::Map(out))
@@ -342,6 +350,22 @@ fn value_to_model(v: &serde_yaml::Value, schema: Option<SchemaCursor<'_>>) -> Re
         serde_yaml::Value::Tagged(_) => Err(Error::Yaml(
             "tagged YAML values are not supported".to_string(),
         )),
+    }
+}
+
+fn at_field(error: Error, prefix: &str) -> Error {
+    match error {
+        Error::NullField { path } => {
+            let separator = if path.is_empty() || path.starts_with('[') {
+                ""
+            } else {
+                "."
+            };
+            Error::NullField {
+                path: format!("{prefix}{separator}{path}"),
+            }
+        }
+        error => error,
     }
 }
 
@@ -586,16 +610,17 @@ mod tests {
     }
 
     #[test]
-    fn null_is_unsupported_scalar() {
+    fn null_names_its_field_path() {
         for input in ["x: ~", "x: null"] {
             let err = from_yaml(input).unwrap_err();
-            assert_eq!(
-                err,
-                Error::UnsupportedScalar {
-                    kind: "null".to_string()
-                }
-            );
+            assert_eq!(err, Error::NullField { path: "x".into() });
         }
+        assert_eq!(
+            from_yaml("ipv4: {addresses: [{ip: null}]}").unwrap_err(),
+            Error::NullField {
+                path: "ipv4.addresses[0].ip".into()
+            },
+        );
     }
 
     #[test]

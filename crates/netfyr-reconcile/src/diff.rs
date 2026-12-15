@@ -4,9 +4,8 @@ use indexmap::IndexMap;
 use netfyr_state::plan::{DeviceObservation, FieldChange, Operation, OperationKind};
 use netfyr_state::{SchemaRegistry, Source, Value};
 
+use crate::address::ADDRESS_PATH;
 use crate::{ChangeProvenance, ReconcileError, address};
-
-const ADDRESS_PATH: &str = "ipv4.addresses";
 
 pub(super) struct DeviceDiff {
     pub changes: Vec<FieldChange>,
@@ -21,6 +20,7 @@ pub(super) fn diff_device(
     list_elements: &IndexMap<String, Vec<String>>,
     source_by_key: &BTreeMap<&str, Source>,
     registry: &SchemaRegistry,
+    partial_update: bool,
 ) -> Result<DeviceDiff, ReconcileError> {
     let mut paths = Vec::new();
     collect_leaves(effective, "", &mut paths);
@@ -105,7 +105,8 @@ pub(super) fn diff_device(
             .and_then(|key| source_by_key.get(key.as_str()))
             .cloned()
             .unwrap_or(Source::Kernel);
-        let (change, address_operations) = address::plan_addresses(device, desired, source)?;
+        let (change, address_operations) =
+            address::plan_addresses(device, desired, source, partial_update)?;
         if !address_operations.is_empty() {
             let insert_at = changes
                 .iter()
@@ -138,7 +139,11 @@ pub(super) fn diff_device(
     })
 }
 
-fn collect_leaves(map: &IndexMap<String, Value>, prefix: &str, output: &mut Vec<String>) {
+pub(super) fn collect_leaves(
+    map: &IndexMap<String, Value>,
+    prefix: &str,
+    output: &mut Vec<String>,
+) {
     for (field, value) in map {
         let path = if prefix.is_empty() {
             field.clone()
@@ -152,7 +157,7 @@ fn collect_leaves(map: &IndexMap<String, Value>, prefix: &str, output: &mut Vec<
     }
 }
 
-fn lookup<'a>(map: &'a IndexMap<String, Value>, path: &str) -> Option<&'a Value> {
+pub(super) fn lookup<'a>(map: &'a IndexMap<String, Value>, path: &str) -> Option<&'a Value> {
     let mut fields = path.split('.');
     let mut value = map.get(fields.next()?)?;
     for field in fields {

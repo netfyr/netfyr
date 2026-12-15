@@ -108,9 +108,12 @@ def backend_probe(pytestconfig, record_testsuite_property):
 
 
 class Probe:
-    def __init__(self, binary, namespaces, read_only=False, engine=False):
+    def __init__(self, binary, namespaces, read_only=False, engine=False, mtu_topology=False):
         paths = [f"/run/netns/{name}" for name in namespaces]
         command = [str(binary), "--engine-current", *paths] if engine else [str(binary), *paths]
+        if mtu_topology:
+            assert engine, "MTU topology observation requires the engine probe"
+            command.insert(2, "--observe-mtu-topology")
         if read_only:
             command = ["setpriv", "--bounding-set=-net_admin", *command]
         if engine:
@@ -157,7 +160,7 @@ def environment(backend_probe):
     namespaces = []
     probes = []
 
-    def create(count=1, read_only=False, engine=False):
+    def create(count=1, read_only=False, engine=False, mtu_topology=False):
         selected = []
         for _ in range(count):
             name = "nfb-" + uuid.uuid4().hex[:12]
@@ -168,7 +171,9 @@ def environment(backend_probe):
             ip(name, "link", "add", "name", "u", "type", "veth", "peer", "name", "v")
             for device in ("a", "b", "u", "v"):
                 ip(name, "link", "set", "dev", device, "up")
-        probe = Probe(backend_probe, selected, read_only=read_only, engine=engine)
+        probe = Probe(
+            backend_probe, selected, read_only=read_only, engine=engine, mtu_topology=mtu_topology,
+        )
         probes.append(probe)
         return selected, probe
 

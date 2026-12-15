@@ -5,6 +5,7 @@
 //! filesystem synchronously before awaiting the backend.
 
 mod error;
+mod partial;
 mod report;
 
 use std::fs;
@@ -12,15 +13,16 @@ use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 use netfyr_policy::{DEFAULT_POLICY_PATHS, load_policy_tiers_with_context};
-use netfyr_reconcile::{Contribution, ReconcilePlan, reconcile};
+use netfyr_reconcile::{Contribution, ReconcilePlan, reconcile, reconcile_partial};
 use netfyr_state::plan::{NamespaceId, Observation};
-use netfyr_state::{SchemaRegistry, Source, State, Warning, to_yaml_query};
+use netfyr_state::{SchemaRegistry, Source, State, Value, Warning, to_yaml_query};
 use serde_json::Value as JsonValue;
 
 pub use error::{DynamicProvider, EngineError};
 pub use netfyr_backend::{NetlinkBackend, NetworkBackend};
 pub use netfyr_reconcile::{ConflictPolicy, MergeOptions};
 pub use netfyr_state::{ApplyOptions as PolicyOptions, Match, MatchBy};
+pub use partial::{PartialRequest, PartialRequestError};
 pub use report::{Applied, Preview};
 
 #[derive(Clone, Debug)]
@@ -99,11 +101,37 @@ impl<'a> Engine<'a> {
     /// Dropping the future cancels at the backend boundary. A write already
     /// submitted to the kernel can still take effect. No rollback is armed.
     pub async fn apply(&self, options: &OperationOptions) -> Result<ApplyOutcome, EngineError> {
-        let prepared = self.prepare(options).await?;
+        let prepared = self.prepare(options, None).await?;
+        self.execute(options, prepared).await
+    }
+
+    /// Apply a named runtime update through the backend's partial apply path.
+    /// It revalidates the plan before writing. No checkpoint or rollback is armed.
+    pub async fn apply_partial(
+        &self,
+        request: &PartialRequest,
+        options: &OperationOptions,
+    ) -> Result<ApplyOutcome, EngineError> {
+        let prepared = self.prepare(options, Some(request)).await?;
+        self.execute(options, prepared).await
+    }
+
+    async fn execute(
+        &self,
+        options: &OperationOptions,
+        prepared: Prepared,
+    ) -> Result<ApplyOutcome, EngineError> {
         if options.dry_run {
             return self.validate(prepared).await.map(ApplyOutcome::DryRun);
         }
-        let execution = self.backend.apply(prepared.plan.diff()).await;
+        let execution = match prepared.plan.partial_target() {
+            Some(target) => {
+                self.backend
+                    .apply_partial(target, prepared.plan.diff())
+                    .await
+            }
+            None => self.backend.apply(prepared.plan.diff()).await,
+        };
         let report = Applied {
             plan: prepared.plan,
             execution,
@@ -139,7 +167,17 @@ impl<'a> Engine<'a> {
 
     /// Plan exactly as apply would, then validate without writes.
     pub async fn preview(&self, options: &OperationOptions) -> Result<Preview, EngineError> {
-        let prepared = self.prepare(options).await?;
+        let prepared = self.prepare(options, None).await?;
+        self.validate(prepared).await
+    }
+
+    /// Plan and validate a partial update without making writes.
+    pub async fn preview_partial(
+        &self,
+        request: &PartialRequest,
+        options: &OperationOptions,
+    ) -> Result<Preview, EngineError> {
+        let prepared = self.prepare(options, Some(request)).await?;
         self.validate(prepared).await
     }
 
@@ -186,10 +224,27 @@ impl<'a> Engine<'a> {
             })
     }
 
-    async fn prepare(&self, options: &OperationOptions) -> Result<Prepared, EngineError> {
+    async fn prepare(
+        &self,
+        options: &OperationOptions,
+        request: Option<&PartialRequest>,
+    ) -> Result<Prepared, EngineError> {
         let loaded = load_policy_tiers_with_context(&options.policy_roots, &options.policy)
             .map_err(EngineError::PolicyLoad)?;
-        let warnings = loaded.warnings;
+        let mut warnings = loaded.warnings;
+        if let Some(request) = request {
+            warnings.extend_from_slice(&request.warnings);
+            if loaded
+                .policies
+                .iter()
+                .any(|policy| policy.name == request.contribution.policy)
+            {
+                return Err(EngineError::PartialNameCollision {
+                    name: request.contribution.policy.clone(),
+                    warnings,
+                });
+            }
+        }
         let mut states = Vec::new();
         let mut providers = Vec::new();
         for policy in loaded.policies {
@@ -218,12 +273,18 @@ impl<'a> Engine<'a> {
             });
         }
         let observation = self.observe(&Match::default(), &warnings).await?;
-        let plan = match reconcile(
-            &contributions,
-            &observation,
-            &SchemaRegistry::new(),
-            &options.merge,
-        ) {
+        let registry = SchemaRegistry::new();
+        let planned = match request {
+            Some(request) => reconcile_partial(
+                &contributions,
+                &request.contribution,
+                &observation,
+                &registry,
+                &options.merge,
+            ),
+            None => reconcile(&contributions, &observation, &registry, &options.merge),
+        };
+        let plan = match planned {
             Ok(plan) => plan,
             Err(source) => {
                 return Err(EngineError::Reconciliation {
@@ -233,6 +294,22 @@ impl<'a> Engine<'a> {
                 });
             }
         };
+        if let (Some(expected), Some(target)) = (
+            request.and_then(|request| request.query_enabled),
+            plan.partial_target(),
+        ) {
+            let satisfied = observation.devices.iter().any(|device| {
+                &device.identity == target
+                    && device.state.fields.get("enabled") == Some(&Value::Bool(expected))
+            });
+            if !satisfied {
+                return Err(EngineError::PartialAdminState {
+                    target: target.name.clone(),
+                    observation: Box::new(observation),
+                    warnings,
+                });
+            }
+        }
         Ok(Prepared {
             plan,
             warnings,
@@ -241,7 +318,14 @@ impl<'a> Engine<'a> {
     }
 
     async fn validate(&self, prepared: Prepared) -> Result<Preview, EngineError> {
-        let execution = self.backend.dry_run(prepared.plan.diff()).await;
+        let execution = match prepared.plan.partial_target() {
+            Some(target) => {
+                self.backend
+                    .dry_run_partial(target, prepared.plan.diff())
+                    .await
+            }
+            None => self.backend.dry_run(prepared.plan.diff()).await,
+        };
         let preview = Preview {
             plan: prepared.plan,
             execution,
