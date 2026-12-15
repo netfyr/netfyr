@@ -51,7 +51,7 @@ fn context(error: BackendError, what: &str) -> BackendError {
     }
 }
 
-fn open_namespace(path: &Path) -> Result<File, BackendError> {
+pub(crate) fn open_namespace(path: &Path) -> Result<File, BackendError> {
     let describe = |error| {
         context(
             BackendError::from_io(BackendErrorKind::NotFound, error),
@@ -119,7 +119,18 @@ impl NetlinkBackend {
     /// changes the calling thread's namespace. Opening the current namespace
     /// does not require the privilege needed to enter a different namespace.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, BackendError> {
-        let namespace_file = open_namespace(path.as_ref())?;
+        Self::open_worker(path.as_ref(), false)
+    }
+
+    /// Open a worker with the optional kernel topology observer for partial MTU
+    /// changes. The observer needs kernel BTF, ftrace, and permission to load
+    /// and attach tracing BPF. Its attachment ends with the worker.
+    pub fn open_with_mtu_topology(path: impl AsRef<Path>) -> Result<Self, BackendError> {
+        Self::open_worker(path.as_ref(), true)
+    }
+
+    fn open_worker(path: &Path, observe_mtu_topology: bool) -> Result<Self, BackendError> {
+        let namespace_file = open_namespace(path)?;
         let metadata = namespace_file.metadata().map_err(|error| {
             context(
                 BackendError::from_io(BackendErrorKind::Internal, error),
@@ -179,6 +190,12 @@ impl NetlinkBackend {
                             return;
                         }
                     };
+                    if observe_mtu_topology {
+                        if let Err(error) = transport.enable_mtu_topology() {
+                            let _ = ready_tx.send(Err(error));
+                            return;
+                        }
+                    }
                     if ready_tx.send(Ok(())).is_err() {
                         return;
                     }
@@ -243,6 +260,11 @@ impl NetlinkBackend {
     /// Open the calling thread's network namespace.
     pub fn current() -> Result<Self, BackendError> {
         Self::open("/proc/thread-self/ns/net")
+    }
+
+    /// Open the calling thread's namespace with the MTU topology observer.
+    pub fn current_with_mtu_topology() -> Result<Self, BackendError> {
+        Self::open_with_mtu_topology("/proc/thread-self/ns/net")
     }
 
     async fn apply_diff(&self, target: Option<&InterfaceId>, diff: &StateDiff) -> ApplyReport {
