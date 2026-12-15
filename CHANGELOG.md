@@ -18,6 +18,12 @@ they name carry that history.
   previewing or applying static policies, with text and JSON execution reports.
   Apply does not arm a checkpoint or provide rollback (core/008-engine).
 
+- Preview and apply named runtime IPv4 and MTU updates on one Ethernet or
+  veth device. Partial planning reports retained addresses and rejects unrelated
+  drift. Linux partial MTU changes require the opt-in kernel topology observer
+  and a device with the generic kernel MTU setter
+  (core/013-partial-configuration-updates).
+
 - Query namespace-bound interface state and execute explicit Ethernet/veth MTU,
   administrative-state, and IPv4 operations with dry-run validation and
   per-operation failure reports. Apply and preview also report backend request

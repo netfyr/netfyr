@@ -14,7 +14,7 @@ use netfyr_backend::{
     NetworkBackend, OperationContext, PlannedOperation, PlannedStatus,
 };
 use netfyr_engine::{
-    ApplyOutcome, DynamicProvider, Engine, EngineError, MatchBy, OperationOptions,
+    ApplyOutcome, DynamicProvider, Engine, EngineError, MatchBy, OperationOptions, PartialRequest,
 };
 use netfyr_policy::PolicyError;
 use netfyr_reconcile::{ConflictPolicy, Diagnostic, ReconcileError};
@@ -62,6 +62,8 @@ enum Call {
     Query(Match),
     Apply(Vec<Operation>),
     DryRun(Vec<Operation>),
+    PartialApply(InterfaceId),
+    PartialDryRun(InterfaceId),
     ApplyDropped,
 }
 
@@ -252,6 +254,34 @@ impl NetworkBackend for Stub {
             report
         })
     }
+
+    fn apply_partial<'a>(
+        &'a self,
+        target: &'a InterfaceId,
+        diff: &'a StateDiff,
+    ) -> BackendFuture<'a, ApplyReport> {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(Call::PartialApply(target.clone()));
+            self.apply(diff).await
+        })
+    }
+
+    fn dry_run_partial<'a>(
+        &'a self,
+        target: &'a InterfaceId,
+        diff: &'a StateDiff,
+    ) -> BackendFuture<'a, DryRunReport> {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(Call::PartialDryRun(target.clone()));
+            self.dry_run(diff).await
+        })
+    }
 }
 
 fn ready<F: Future>(future: F) -> F::Output {
@@ -259,6 +289,97 @@ fn ready<F: Future>(future: F) -> F::Output {
         Poll::Ready(output) => output,
         Poll::Pending => panic!("immediate stub unexpectedly pending"),
     }
+}
+
+#[test]
+fn a_partial_request_cannot_reuse_a_selected_policy_name() {
+    let stored = Policies::new();
+    stored.write("office.yaml", "match: {name: eth0}\nmtu: 1500");
+    let options = stored.options();
+    let request =
+        PartialRequest::from_yaml("office", "match: {name: eth0}\nmtu: 1400", &options.policy)
+            .unwrap();
+    let backend = Stub::new();
+    let engine = Engine::new(&backend);
+    assert!(matches!(
+        ready(engine.preview_partial(&request, &options)),
+        Err(EngineError::PartialNameCollision { name, .. }) if name == "office"
+    ));
+    assert!(matches!(
+        ready(engine.apply_partial(&request, &options)),
+        Err(EngineError::PartialNameCollision { name, .. }) if name == "office"
+    ));
+    assert!(backend.take_calls().is_empty());
+}
+
+#[test]
+fn partial_mtu_uses_the_same_plan_for_preview_and_apply_with_a_capable_backend() {
+    let stored = Policies::new();
+    stored.write("office.yaml", "match: {name: eth0}\nmtu: 1500");
+    let options = stored.options();
+    let request =
+        PartialRequest::from_yaml("change", "match: {name: eth0}\nmtu: 1400", &options.policy)
+            .unwrap()
+            .with_priority(101);
+    let backend = Stub::new();
+    let engine = Engine::new(&backend);
+    let preview = ready(engine.preview_partial(&request, &options)).unwrap();
+    assert_eq!(
+        preview.plan.diff().operations[0].kind,
+        OperationKind::SetMtu(1400)
+    );
+    let target = preview.plan.partial_target().unwrap();
+    assert_eq!(
+        backend.take_calls(),
+        [
+            Call::Query(Match::default()),
+            Call::PartialDryRun(target.clone()),
+            Call::DryRun(preview.plan.diff().operations.clone()),
+        ],
+    );
+    let ApplyOutcome::Applied(applied) = ready(engine.apply_partial(&request, &options)).unwrap()
+    else {
+        panic!("expected a write");
+    };
+    assert_eq!(applied.plan, preview.plan);
+    assert_eq!(
+        backend.take_calls(),
+        [
+            Call::Query(Match::default()),
+            Call::PartialApply(target.clone()),
+            Call::Apply(applied.plan.diff().operations.clone()),
+        ],
+    );
+    let ApplyOutcome::Applied(repeated) = ready(engine.apply_partial(&request, &options)).unwrap()
+    else {
+        panic!("expected apply outcome");
+    };
+    assert!(repeated.plan.diff().operations.is_empty());
+    let ApplyOutcome::Applied(restored) = ready(engine.apply(&options)).unwrap() else {
+        panic!("expected stored intent to apply");
+    };
+    assert_eq!(
+        restored.plan.diff().operations[0].kind,
+        OperationKind::SetMtu(1500)
+    );
+}
+
+#[test]
+fn edited_query_cannot_change_administrative_state_in_a_partial_request() {
+    let options = Policies::new();
+    let options = options.options();
+    let request = PartialRequest::from_yaml(
+        "change",
+        "name: eth0\nenabled: true\nmtu: 1400",
+        &options.policy,
+    )
+    .unwrap();
+    let backend = Stub::new();
+    assert!(matches!(
+        ready(Engine::new(&backend).apply_partial(&request, &options)),
+        Err(EngineError::PartialAdminState { target, .. }) if target == "eth0"
+    ));
+    assert_eq!(backend.take_calls(), [Call::Query(Match::default())]);
 }
 
 fn selector(name: &str) -> Match {
@@ -476,9 +597,17 @@ fn load_production_and_dynamic_policy_errors_precede_backend_query() {
         "match: { name: eth0 }\nmtu: 9000\nipv4: { dhcp4: {} }\n",
     );
     policies.write("other.yaml", "name: eth0\ncarrier: true\nmtu: 1400\n");
+    let partial = PartialRequest::from_yaml(
+        "change",
+        "match: {name: eth0}\nmtu: 1600\n",
+        &options.policy,
+    )
+    .unwrap();
     for error in [
         ready(engine.apply(&options)).unwrap_err(),
         ready(engine.preview(&options)).unwrap_err(),
+        ready(engine.apply_partial(&partial, &options)).unwrap_err(),
+        ready(engine.preview_partial(&partial, &options)).unwrap_err(),
     ] {
         assert!(matches!(&error, EngineError::DynamicProvider {
             policy, provider: DynamicProvider::Declaration { kind, location }, ..

@@ -29,8 +29,75 @@ When using query YAML as policy, select the interfaces you intend to manage.
 For example, an unfiltered query can include loopback with MTU `65536`, above
 the policy schema limit of `65535`. Omit that interface from the policy input.
 
-The engine is a Rust library. It does not provide a CLI, run dynamic providers,
-or arm a checkpoint or rollback for apply.
+For a runtime-only update, pass a named `PartialRequest` to
+`Engine::preview_partial` or `Engine::apply_partial`. Supply one native YAML
+state selecting a physical Ethernet or veth interface. Pass this state to
+`PartialRequest::from_yaml` with a name distinct from the selected policies.
+
+```yaml
+match:
+  name: eth0
+ipv4:
+  addresses:
+    - ip: 192.0.2.10/24
+```
+
+Omitting `ipv4.addresses` leaves addresses outside the request. An explicit
+list manages addresses on the interface. The effective list combines the
+address contributions from the request and all selected policies. An empty
+list contributes no addresses. Apply adds missing addresses from the effective
+list and removes observed addresses outside it. When the request supplies an
+empty list, preview names the policies whose addresses stay in the effective list.
+Preview reports which generated IPv4 routes each address operation installs
+or withdraws, including the preferred source. A rebuild removes secondaries
+before their primary. The Linux backend rejects address operations that could
+change configured routes or lose configured ARP neighbors or proxy entries.
+It also checks the scheduled removal when an address receives a finite
+lifetime. Preview describes expiry against the projected configuration.
+Concurrent changes to routes, addresses or neighbors can affect what happens
+when that lifetime ends. Removing an address can interrupt masqueraded
+connections that use it. Predicting subnet broadcast routes for new addresses
+requires Linux 5.14 or newer.
+
+An untagged `NOARP` entry with the kernel's exact Ethernet broadcast or
+multicast mapping is treated as cache. Linux exposes the same neighbor fields
+for a manually added entry with those attributes.
+
+The request merges with selected static policies at the normal static
+priority. Use `with_priority` to choose another priority. Planning rejects
+changes outside the requested fields and changes with unsupported dependencies.
+Edited query YAML can include `enabled` if it matches the current administrative
+state.
+
+For partial MTU changes on Linux, build the backend with the
+`mtu-topology-bpf` feature and open it with
+`NetlinkBackend::current_with_mtu_topology` or
+`NetlinkBackend::open_with_mtu_topology`. Building the probe requires Clang
+with a BPF target, Linux and libbpf development headers, and libelf and zlib
+development files. The running kernel needs BTF and fentry support. Run the
+observer in the initial PID namespace with permission to load and attach
+tracing BPF and with access to procfs. The observer uses the
+`linkwatch_sync_dev` hook during an exact link query. Applying changes also
+requires network administration permission in the target namespace.
+
+The observer reads the kernel's link relationships, including dependents
+hidden from namespace-local netlink. Partial MTU changes require a link
+with no upper or lower links and the generic kernel MTU setter. The backend
+also rejects device-bound kernel protocol handlers, PPPoE sessions in the target
+namespace, and loaded or built-in RXE and eRDMA drivers whose link bindings
+cannot be proven. The checks cover the stock Linux dependencies described here.
+
+Preview shows the IPv6 MTU effect. The backend requires existing IPv6 device
+configuration and a target MTU of at least 1280, and rejects changes that
+would overwrite independently configured MTUs. The default backend rejects a
+changed MTU in partial requests. The optional BPF program is unpinned and
+released when the namespace worker closes.
+
+Policy files remain available for the next invocation, which can reassert
+stored intent. The Rust library rejects one-shot requests when selected
+policies declare dynamic providers. Apply has no checkpoint or rollback.
+Other resources, persistent updates, and nmstate translation depend on their
+own contracts.
 
 ## Build and test
 

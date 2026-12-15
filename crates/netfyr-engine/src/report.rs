@@ -179,6 +179,13 @@ impl Report<'_> {
             (false, _) => "failed",
         };
         let mut text = format!("{} {status}\n", self.title);
+        if let Some(update) = self.plan.partial_update() {
+            let _ = writeln!(
+                text,
+                "Partial request {:?} on {}",
+                update.name, update.target.name
+            );
+        }
         if let Some(error) = self.request_error {
             let _ = writeln!(text, "Backend request error: {error}");
         }
@@ -285,7 +292,7 @@ impl Report<'_> {
 
     fn render_json(&self) -> Json {
         let plan = netfyr_reconcile::render_json(self.plan);
-        json!({
+        let mut report = json!({
             "schema_version": 1,
             "operation": self.title.to_ascii_lowercase(),
             "success": self.success,
@@ -311,7 +318,11 @@ impl Report<'_> {
                 "key": warning.key,
                 "known_read_only": warning.known_read_only,
             })).collect::<Vec<_>>(),
-        })
+        });
+        if let Some(update) = plan.get("partial_update") {
+            report["partial_update"] = update.clone();
+        }
+        report
     }
 }
 
