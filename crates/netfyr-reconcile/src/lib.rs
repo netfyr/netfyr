@@ -181,6 +181,7 @@ fn reconcile_inner(
         changes,
         operations,
         diagnostics: Vec::new(),
+        partial_preconditions: scope.as_ref().map(partial::Scope::preconditions),
     };
     diff.diagnostics = diagnostics
         .iter()

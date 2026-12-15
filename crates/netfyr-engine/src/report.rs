@@ -421,6 +421,7 @@ fn skip_name(reason: &SkipReason) -> &'static str {
     match reason {
         SkipReason::AlreadySatisfied => "already-satisfied",
         SkipReason::ReadOnly => "read-only",
+        SkipReason::PreflightFailed => "preflight-failed",
         SkipReason::DependencyFailed { .. } => "dependency-failed",
     }
 }

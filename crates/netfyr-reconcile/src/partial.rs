@@ -1,5 +1,7 @@
 use netfyr_state::Value;
-use netfyr_state::plan::{FieldChange, InterfaceId};
+use netfyr_state::plan::{
+    AddressGroupPrecondition, DeviceObservation, FieldChange, InterfaceId, PartialPreconditions,
+};
 
 use crate::address::{ADDRESS_PATH, address_identity};
 use crate::bind::BoundDevice;
@@ -9,7 +11,7 @@ use crate::{Contribution, Diagnostic, PartialUpdate, ReconcileError};
 
 pub(super) struct Scope<'a> {
     request: &'a Contribution,
-    target: &'a InterfaceId,
+    target: &'a DeviceObservation,
     paths: Vec<String>,
 }
 
@@ -37,18 +39,21 @@ impl<'a> Scope<'a> {
                     .iter()
                     .any(|input| input.key == request.key)
             })
-            .map(|device| &device.observation.identity)
+            .map(|device| device.observation)
             .collect();
         let [target] = matches.as_slice() else {
             return Err(ReconcileError::PartialTargetCount {
                 selector: Box::new(request.match_spec.clone()),
-                matches: matches.into_iter().cloned().collect(),
+                matches: matches
+                    .into_iter()
+                    .map(|device| device.identity.clone())
+                    .collect(),
             });
         };
         // The native backend reports veth with the same type as physical Ethernet.
-        if target.device_type != "ethernet" {
+        if target.identity.device_type != "ethernet" {
             return Err(ReconcileError::UnsupportedPartialTarget(Box::new(
-                (*target).clone(),
+                target.identity.clone(),
             )));
         }
         Ok(Self {
@@ -59,14 +64,34 @@ impl<'a> Scope<'a> {
     }
 
     pub(super) fn includes(&self, change: &FieldChange) -> bool {
-        change.target == *self.target && self.paths.contains(&change.field)
+        change.target == self.target.identity && self.paths.contains(&change.field)
     }
 
     pub(super) fn update(&self) -> PartialUpdate {
         PartialUpdate {
             name: self.request.policy.clone(),
-            target: self.target.clone(),
+            target: self.target.identity.clone(),
             fields: self.request.fields.clone(),
+        }
+    }
+
+    pub(super) fn preconditions(&self) -> PartialPreconditions {
+        let mtu = match (
+            self.request.fields.contains_key("mtu"),
+            self.target.state.fields.get("mtu"),
+        ) {
+            (true, Some(Value::U64(mtu))) => u32::try_from(*mtu).ok(),
+            _ => None,
+        };
+        PartialPreconditions {
+            target: self.target.identity.clone(),
+            mtu,
+            addresses: lookup(&self.request.fields, ADDRESS_PATH).map(|_| {
+                AddressGroupPrecondition {
+                    addresses: self.target.addresses.clone(),
+                    observed_at: self.target.observed_at,
+                }
+            }),
         }
     }
 
@@ -75,7 +100,7 @@ impl<'a> Scope<'a> {
         target: &InterfaceId,
         merged: &Merged,
     ) -> impl Iterator<Item = Diagnostic> {
-        let explain = target == self.target
+        let explain = *target == self.target.identity
             && matches!(lookup(&self.request.fields, ADDRESS_PATH), Some(Value::List(list)) if list.is_empty());
         let addresses = match lookup(&merged.fields, ADDRESS_PATH) {
             Some(Value::List(addresses)) if explain => addresses.as_slice(),

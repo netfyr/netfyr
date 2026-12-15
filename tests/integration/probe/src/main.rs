@@ -63,6 +63,7 @@ fn reason_name(reason: &SkipReason) -> &'static str {
     match reason {
         SkipReason::AlreadySatisfied => "AlreadySatisfied",
         SkipReason::ReadOnly => "ReadOnly",
+        SkipReason::PreflightFailed => "PreflightFailed",
         SkipReason::DependencyFailed { .. } => "DependencyFailed",
     }
 }
@@ -245,6 +246,8 @@ fn plan(input: &Json, cached: &Observation) -> Result<StateDiff, String> {
                         flags,
                         scope: 0,
                         peer: None,
+                        broadcast: std::net::Ipv4Addr::UNSPECIFIED,
+                        prefix_metric: 0,
                     });
                 }
             }

@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures_util::FutureExt;
-use netfyr_state::plan::{AddressGroupPrecondition, FieldChange};
+use netfyr_state::plan::{AddressGroupPrecondition, FieldChange, PartialPreconditions};
 
 use super::*;
 
@@ -17,6 +17,11 @@ struct MockIo {
     cancel_on_inventory: Option<Arc<AtomicBool>>,
     cancel_on_identity: Option<Arc<AtomicBool>>,
     cascade_primary: bool,
+    mtu_observations: std::collections::VecDeque<Result<u32, BackendError>>,
+    fail_mtu_verification: bool,
+    ipv4_checks: std::collections::VecDeque<Result<Ipv4Check, BackendError>>,
+    ipv4_check_phases: Vec<bool>,
+    fail_ipv4_verification_at: Option<usize>,
 }
 
 impl MockIo {
@@ -35,6 +40,11 @@ impl MockIo {
             cancel_on_inventory: None,
             cancel_on_identity: None,
             cascade_primary: false,
+            mtu_observations: Default::default(),
+            fail_mtu_verification: false,
+            ipv4_checks: Default::default(),
+            ipv4_check_phases: Vec::new(),
+            fail_ipv4_verification_at: None,
         }
     }
 }
@@ -99,6 +109,73 @@ impl Io for MockIo {
         })
     }
 
+    fn check_partial_ipv4<'a>(
+        &'a mut self,
+        _: &'a DeviceObservation,
+        _: &'a OperationKind,
+        _: &'a [Operation],
+        projection: Option<&'a mut Option<Ipv4Projection>>,
+        _: &'a BTreeSet<Ipv4Addr>,
+    ) -> IoFuture<'a, Result<Ipv4Check, BackendError>> {
+        Box::pin(async move {
+            self.ipv4_check_phases.push(projection.is_some());
+            self.ipv4_checks
+                .pop_front()
+                .unwrap_or_else(|| Ok(Ipv4Check::default()))
+        })
+    }
+
+    fn verify_partial_ipv4<'a>(
+        &'a mut self,
+        _: &'a InterfaceId,
+        _: &'a Ipv4Check,
+    ) -> IoFuture<'a, Result<(), BackendError>> {
+        Box::pin(async move {
+            if self.fail_ipv4_verification_at == Some(self.attempts.len()) {
+                return Err(BackendError::new(
+                    BackendErrorKind::QueryFailed,
+                    "fixture route inventory unavailable",
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn check_partial_mtu<'a>(
+        &'a mut self,
+        target: &'a InterfaceId,
+        _: u32,
+        desired: u32,
+    ) -> IoFuture<'a, Result<MtuCheck, BackendError>> {
+        Box::pin(async move {
+            let ipv6_mtu = self
+                .mtu_observations
+                .pop_front()
+                .unwrap_or_else(|| Err(mtu_dependencies_unavailable(target)))?;
+            Ok(MtuCheck {
+                diagnostics: Vec::new(),
+                ipv6_mtu,
+                desired,
+            })
+        })
+    }
+
+    fn verify_partial_mtu<'a>(
+        &'a mut self,
+        _: &'a InterfaceId,
+        _: &'a MtuCheck,
+    ) -> IoFuture<'a, Result<(), BackendError>> {
+        Box::pin(async move {
+            if self.fail_mtu_verification {
+                return Err(BackendError::new(
+                    BackendErrorKind::StaleState,
+                    "fixture introduced a dependent link",
+                ));
+            }
+            Ok(())
+        })
+    }
+
     fn execute<'a>(
         &'a mut self,
         target: &'a InterfaceId,
@@ -140,6 +217,8 @@ impl Io for MockIo {
                             | if secondary { IFA_F_SECONDARY } else { 0 },
                         scope: 0,
                         peer: None,
+                        broadcast: Ipv4Addr::UNSPECIFIED,
+                        prefix_metric: 0,
                     });
                 }
                 OperationKind::RemoveIpv4(address) => {
@@ -234,6 +313,8 @@ fn observed(address: Ipv4Address, secondary: bool) -> AddressObservation {
         address,
         scope: 0,
         peer: None,
+        broadcast: Ipv4Addr::UNSPECIFIED,
+        prefix_metric: 0,
     }
 }
 
@@ -277,6 +358,474 @@ fn preview(io: &mut MockIo, operations: Vec<Operation>) -> DryRunReport {
     preview_plan(io, &plan(operations))
         .now_or_never()
         .expect("mock I/O is immediately ready")
+}
+
+#[test]
+fn partial_preflight_prevents_all_writes_when_mtu_dependencies_are_unavailable() {
+    let mut target = device(1);
+    target.addresses.push(observed(address(4), false));
+    let mut io = MockIo::new(vec![target.clone()]);
+    let mut invalid = address(3);
+    invalid.prefix_len = 33;
+    let diff = plan(vec![
+        op(&target, OperationKind::SetMtu(1400), &[]),
+        op(&target, OperationKind::AddIpv4(address(2)), &[]),
+        op(&target, OperationKind::AddIpv4(invalid), &[]),
+        op(&target, OperationKind::AddIpv4(address(4)), &[]),
+        op(&target, OperationKind::AddIpv4(address(5)), &[0]),
+    ]);
+    let report = apply_partial_plan(&mut io, &target.identity, &diff, &|| false)
+        .now_or_never()
+        .unwrap();
+    assert!(!report.is_success());
+    assert!(io.attempts.is_empty());
+    assert_eq!(failed_indices(&report.failed), [0, 2]);
+    assert!(report.failed[0].error.message.contains("MTU dependencies"));
+    assert!(
+        report.failed[1]
+            .error
+            .message
+            .contains("prefix length exceeds 32")
+    );
+    assert!(report.request_error.is_none());
+    assert!(report.succeeded.is_empty());
+    assert_eq!(
+        report
+            .skipped
+            .iter()
+            .map(|entry| (entry.context.index, entry.reason.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (1, SkipReason::PreflightFailed),
+            (3, SkipReason::AlreadySatisfied),
+            (
+                4,
+                SkipReason::DependencyFailed {
+                    operations: vec![0]
+                }
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_partial_noop_still_revalidates_its_target() {
+    let target = device(1);
+    let mut io = MockIo::new(Vec::new());
+    let report = preview_partial_plan(&mut io, &target.identity, &StateDiff::default())
+        .now_or_never()
+        .unwrap();
+    assert_eq!(
+        report.request_error.unwrap().kind,
+        BackendErrorKind::NotFound
+    );
+}
+
+#[test]
+fn partial_apply_revalidates_an_explicitly_empty_inventory_before_mtu_write() {
+    let planned = device(1);
+    let mut current = planned.clone();
+    current.addresses.push(observed(address(1), false));
+    let mut io = MockIo::new(vec![current]);
+    let diff = StateDiff {
+        partial_preconditions: Some(PartialPreconditions {
+            target: planned.identity.clone(),
+            mtu: Some(1500),
+            addresses: Some(AddressGroupPrecondition {
+                addresses: Vec::new(),
+                observed_at: planned.observed_at,
+            }),
+        }),
+        ..plan(vec![op(&planned, OperationKind::SetMtu(1400), &[])])
+    };
+    let report = apply_partial_plan(&mut io, &planned.identity, &diff, &|| false)
+        .now_or_never()
+        .unwrap();
+    assert_eq!(
+        report.request_error.unwrap().kind,
+        BackendErrorKind::StaleState
+    );
+    assert!(io.attempts.is_empty());
+}
+
+#[test]
+fn partial_apply_reports_a_new_address_during_an_mtu_write() {
+    let planned = device(1);
+    let mut after = planned.clone();
+    after.addresses.push(observed(address(1), false));
+    after.state.fields.insert("mtu".into(), Value::U64(1400));
+    let mut io = MockIo::new(vec![planned.clone()]);
+    io.mtu_observations.extend([Ok(1500), Ok(1500)]);
+    io.inventory_override_at = Some((
+        3,
+        Observation {
+            devices: vec![after],
+            diagnostics: Vec::new(),
+        },
+    ));
+    let diff = StateDiff {
+        partial_preconditions: Some(PartialPreconditions {
+            target: planned.identity.clone(),
+            mtu: Some(1500),
+            addresses: Some(AddressGroupPrecondition {
+                addresses: Vec::new(),
+                observed_at: planned.observed_at,
+            }),
+        }),
+        ..plan(vec![op(&planned, OperationKind::SetMtu(1400), &[])])
+    };
+    let report = apply_partial_plan(&mut io, &planned.identity, &diff, &|| false)
+        .now_or_never()
+        .unwrap();
+    assert_eq!(failed_kinds(&report.failed), [BackendErrorKind::StaleState]);
+    assert!(
+        report.failed[0]
+            .error
+            .message
+            .contains("acknowledged the MTU write")
+    );
+    assert_eq!(io.attempts.len(), 1);
+}
+
+#[test]
+fn partial_apply_stops_when_explicit_mtu_changes_during_an_ipv4_write() {
+    let planned = device(1);
+    let mut after = planned.clone();
+    after.addresses.push(observed(address(1), false));
+    after.state.fields.insert("mtu".into(), Value::U64(1400));
+    let mut io = MockIo::new(vec![planned.clone()]);
+    io.inventory_override_at = Some((
+        3,
+        Observation {
+            devices: vec![after],
+            diagnostics: Vec::new(),
+        },
+    ));
+    let diff = StateDiff {
+        partial_preconditions: Some(PartialPreconditions {
+            target: planned.identity.clone(),
+            mtu: Some(1500),
+            addresses: Some(AddressGroupPrecondition {
+                addresses: Vec::new(),
+                observed_at: planned.observed_at,
+            }),
+        }),
+        ..plan(vec![
+            op(&planned, OperationKind::AddIpv4(address(1)), &[]),
+            op(&planned, OperationKind::AddIpv4(address(2)), &[]),
+        ])
+    };
+    let report = apply_partial_plan(&mut io, &planned.identity, &diff, &|| false)
+        .now_or_never()
+        .unwrap();
+    assert_eq!(failed_kinds(&report.failed), [BackendErrorKind::StaleState]);
+    assert!(
+        report.failed[0]
+            .error
+            .message
+            .contains("acknowledged the IPv4 write")
+    );
+    assert_eq!(report.skipped[0].context.index, 1);
+    assert_eq!(
+        io.attempts,
+        [(planned.identity, OperationKind::AddIpv4(address(1)))]
+    );
+}
+
+#[test]
+fn partial_inventory_tracks_prefix_order_route_attributes_and_lifetime_decay() {
+    let mut planned = device(1);
+    let mut finite = address(1);
+    finite.valid_lft = Some(300);
+    let mut independent = address(3);
+    independent.prefix_len = 32;
+    planned.addresses = vec![
+        observed(finite, false),
+        observed(address(2), true),
+        observed(independent, false),
+    ];
+    let diff = StateDiff {
+        partial_preconditions: Some(PartialPreconditions {
+            target: planned.identity.clone(),
+            mtu: Some(1500),
+            addresses: Some(AddressGroupPrecondition {
+                addresses: planned.addresses.clone(),
+                observed_at: planned.observed_at,
+            }),
+        }),
+        ..StateDiff::default()
+    };
+    let mut current = planned.clone();
+    current.observed_at += Duration::from_secs(10);
+    current.addresses[0].address.valid_lft = Some(290);
+    current.addresses.rotate_right(1);
+    assert!(check_partial_preconditions(&current, &diff).is_ok());
+
+    let changes: [fn(&mut DeviceObservation); 5] = [
+        |device| device.addresses.swap(1, 2),
+        |device| device.addresses[1].address.valid_lft = Some(300),
+        |device| device.addresses[1].broadcast = Ipv4Addr::new(192, 0, 2, 255),
+        |device| device.addresses[1].prefix_metric = 44,
+        |device| {
+            device.state.fields.insert("mtu".into(), Value::U64(1600));
+        },
+    ];
+    for changed in changes {
+        let mut device = current.clone();
+        changed(&mut device);
+        assert_eq!(
+            check_partial_preconditions(&device, &diff)
+                .unwrap_err()
+                .kind,
+            BackendErrorKind::StaleState,
+        );
+    }
+}
+
+#[test]
+fn partial_mtu_requires_the_same_dependency_observation_before_writing() {
+    let target = device(1);
+    let mut io = MockIo::new(vec![target.clone()]);
+    io.mtu_observations.extend([Ok(1500), Ok(1450)]);
+    let diff = plan(vec![op(&target, OperationKind::SetMtu(1400), &[])]);
+    let report = apply_partial_plan(&mut io, &target.identity, &diff, &|| false)
+        .now_or_never()
+        .unwrap();
+    assert!(io.attempts.is_empty());
+    assert_eq!(report.failed[0].error.kind, BackendErrorKind::StaleState);
+}
+
+#[test]
+fn a_fresh_mtu_dependency_refusal_blocks_independent_ipv4_writes() {
+    let target = device(1);
+    let diff = plan(vec![
+        op(&target, OperationKind::SetMtu(1400), &[]),
+        op(&target, OperationKind::AddIpv4(address(2)), &[]),
+    ]);
+    for kind in [
+        BackendErrorKind::UnsupportedOperation,
+        BackendErrorKind::QueryFailed,
+    ] {
+        let mut cause = BackendError::new(kind, "fixture introduced a dependent link");
+        cause.errno = Some(libc::EBUSY);
+        cause.extack = Some("fixture MTU check refusal".into());
+        let mut io = MockIo::new(vec![target.clone()]);
+        io.mtu_observations.extend([Ok(1500), Err(cause.clone())]);
+        let report = apply_partial_plan(&mut io, &target.identity, &diff, &|| false)
+            .now_or_never()
+            .unwrap();
+
+        assert!(io.attempts.is_empty());
+        assert_eq!(failed_kinds(&report.failed), [BackendErrorKind::StaleState]);
+        let error = &report.failed[0].error;
+        assert!(error.message.contains(&cause.message));
+        assert_eq!(error.errno, cause.errno);
+        assert_eq!(error.extack, cause.extack);
+        assert_eq!(report.skipped[0].context.index, 1);
+        assert_eq!(
+            report.skipped[0].reason,
+            SkipReason::DependencyFailed {
+                operations: vec![0]
+            },
+        );
+    }
+}
+
+#[test]
+fn unconfirmed_mtu_effects_block_the_rest_of_a_partial_update() {
+    let target = device(1);
+    let mut io = MockIo::new(vec![target.clone()]);
+    io.mtu_observations.extend([Ok(1500), Ok(1500)]);
+    io.fail_mtu_verification = true;
+    let diff = plan(vec![
+        op(&target, OperationKind::SetMtu(1400), &[]),
+        op(&target, OperationKind::AddIpv4(address(2)), &[]),
+    ]);
+    let report = apply_partial_plan(&mut io, &target.identity, &diff, &|| false)
+        .now_or_never()
+        .unwrap();
+    assert_eq!(
+        io.attempts.as_slice(),
+        [(target.identity, OperationKind::SetMtu(1400))]
+    );
+    assert_eq!(
+        report.failed[0].error.kind,
+        BackendErrorKind::OutcomeUnknown
+    );
+    assert_eq!(report.skipped[0].context.index, 1);
+}
+
+#[test]
+fn partial_ipv4_requires_the_same_route_effects_before_writing() {
+    let target = device(1);
+    let mut changed = Ipv4Check::default();
+    changed.diagnostics.push(Diagnostic {
+        target: Some(target.identity.clone()),
+        field: Some("ipv4.routes".into()),
+        message: "fixture route changed after preflight".into(),
+    });
+    let mut blocked = BackendError::new(
+        BackendErrorKind::UnsupportedOperation,
+        "fixture route would be lost",
+    );
+    blocked.errno = Some(libc::EBUSY);
+    let diff = plan(vec![
+        op(&target, OperationKind::AddIpv4(address(2)), &[]),
+        op(&target, OperationKind::AddIpv4(address(3)), &[]),
+    ]);
+    for fresh_check in [Ok(changed), Err(blocked)] {
+        let cause = fresh_check.as_ref().err().cloned();
+        let mut io = MockIo::new(vec![target.clone()]);
+        io.ipv4_checks.extend([
+            Ok(Ipv4Check::default()),
+            Ok(Ipv4Check::default()),
+            fresh_check,
+        ]);
+        let report = apply_partial_plan(&mut io, &target.identity, &diff, &|| false)
+            .now_or_never()
+            .unwrap();
+        assert_eq!(io.ipv4_check_phases, [true, true, false]);
+        assert!(io.attempts.is_empty());
+        assert_eq!(failed_kinds(&report.failed), [BackendErrorKind::StaleState]);
+        assert_eq!(report.skipped[0].context.index, 1);
+        if let Some(cause) = cause {
+            assert!(report.failed[0].error.message.contains(&cause.message));
+            assert_eq!(report.failed[0].error.errno, cause.errno);
+        }
+    }
+}
+
+#[test]
+fn unconfirmed_ipv4_route_effects_block_the_rest_of_a_partial_update() {
+    let target = device(1);
+    let mut io = MockIo::new(vec![target.clone()]);
+    io.fail_ipv4_verification_at = Some(2);
+    let diff = plan(vec![
+        op(&target, OperationKind::AddIpv4(address(2)), &[]),
+        op(&target, OperationKind::AddIpv4(address(3)), &[]),
+        op(&target, OperationKind::AddIpv4(address(4)), &[]),
+    ]);
+    let report = apply_partial_plan(&mut io, &target.identity, &diff, &|| false)
+        .now_or_never()
+        .unwrap();
+    assert_eq!(io.ipv4_check_phases, [true, true, true, false, false]);
+    assert_eq!(indices(&report.succeeded), [0]);
+    assert_eq!(failed_indices(&report.failed), [1]);
+    assert_eq!(
+        failed_kinds(&report.failed),
+        [BackendErrorKind::OutcomeUnknown]
+    );
+    assert_eq!(report.skipped[0].context.index, 2);
+    assert_eq!(io.attempts.len(), 2);
+}
+
+#[test]
+fn partial_preflight_rejects_new_addresses_in_an_unplanned_prefix_group() {
+    let mut target = device(1);
+    let mut added_later = address(7);
+    added_later.ip = Ipv4Addr::new(198, 51, 100, 7);
+    target.addresses.push(observed(added_later, false));
+    let mut io = MockIo::new(vec![target.clone()]);
+    let mut diff = plan(vec![op(&target, OperationKind::AddIpv4(address(2)), &[])]);
+    diff.changes.push(FieldChange {
+        target: target.identity.clone(),
+        field: "ipv4.addresses".into(),
+        old: Some(Value::List(Vec::new())),
+        desired: None,
+        source: Source::Kernel,
+    });
+    let report = apply_partial_plan(&mut io, &target.identity, &diff, &|| false)
+        .now_or_never()
+        .unwrap();
+    assert_eq!(
+        report.request_error.unwrap().kind,
+        BackendErrorKind::StaleState
+    );
+    assert!(report.failed.is_empty());
+    assert_eq!(report.skipped[0].reason, SkipReason::PreflightFailed);
+    assert!(io.attempts.is_empty());
+}
+
+#[test]
+fn partial_apply_preserves_results_when_a_write_fails_after_preflight() {
+    let target = device(1);
+    let mut io = MockIo::new(vec![target.clone()]);
+    io.fail_execute_at = Some(2);
+    let diff = plan(vec![
+        op(&target, OperationKind::AddIpv4(address(2)), &[]),
+        op(&target, OperationKind::AddIpv4(address(3)), &[0]),
+        op(&target, OperationKind::AddIpv4(address(4)), &[1]),
+    ]);
+    let report = apply_partial_plan(&mut io, &target.identity, &diff, &|| false)
+        .now_or_never()
+        .unwrap();
+    assert!(!report.is_success());
+    assert!(report.request_error.is_none());
+    assert_eq!(indices(&report.succeeded), vec![0]);
+    assert_eq!(failed_indices(&report.failed), vec![1]);
+    assert_eq!(report.skipped[0].context.index, 2);
+    assert_eq!(io.attempts.len(), 2);
+}
+
+#[test]
+fn partial_apply_requires_replanning_when_another_prefix_appears_during_a_write() {
+    let target = device(1);
+    let mut outside = address(7);
+    outside.ip = Ipv4Addr::new(198, 51, 100, 7);
+    let mut after_second_write = target.clone();
+    after_second_write.addresses = vec![
+        observed(address(1), false),
+        observed(address(2), true),
+        observed(outside, false),
+    ];
+    let mut independent = address(3);
+    independent.ip = Ipv4Addr::new(203, 0, 113, 3);
+    let operations = vec![
+        op(&target, OperationKind::AddIpv4(address(1)), &[]),
+        op(&target, OperationKind::AddIpv4(address(2)), &[0]),
+        op(&target, OperationKind::AddIpv4(independent), &[]),
+    ];
+    let io = |verification_call| {
+        let mut io = MockIo::new(vec![target.clone()]);
+        io.inventory_override_at = Some((
+            verification_call,
+            Observation {
+                devices: vec![after_second_write.clone()],
+                diagnostics: Vec::new(),
+            },
+        ));
+        io
+    };
+
+    let mut partial = io(4);
+    let report = apply_partial_plan(
+        &mut partial,
+        &target.identity,
+        &plan(operations.clone()),
+        &|| false,
+    )
+    .now_or_never()
+    .unwrap();
+    assert_eq!(indices(&report.succeeded), [0]);
+    assert_eq!(failed_indices(&report.failed), [1]);
+    assert_eq!(failed_kinds(&report.failed), [BackendErrorKind::StaleState]);
+    assert_eq!(report.skipped[0].context.index, 2);
+    assert_eq!(
+        report.skipped[0].reason,
+        SkipReason::DependencyFailed {
+            operations: vec![1]
+        }
+    );
+    assert_eq!(partial.attempts.len(), 2);
+    assert_eq!(
+        partial.observation.devices[0].addresses,
+        after_second_write.addresses
+    );
+
+    let mut ordinary = io(3);
+    let report = apply(&mut ordinary, operations);
+    assert_eq!(indices(&report.succeeded), [0, 1, 2]);
+    assert!(report.is_success());
 }
 
 fn indices(contexts: &[OperationContext]) -> Vec<usize> {
@@ -387,6 +936,7 @@ fn dry_run_reports_changes_and_operations_without_claiming_writes() {
             field: None,
             message: "test diagnostic".into(),
         }],
+        partial_preconditions: None,
     };
     let mut io = MockIo::new(vec![target]);
     let report = preview_plan(&mut io, &diff).now_or_never().unwrap();
@@ -1407,4 +1957,13 @@ fn an_unreachable_worker_fails_roots_and_blocks_dependents() {
             })
         ]
     );
+}
+
+#[test]
+fn projected_loopback_address_uses_the_netlink_default_scope() {
+    let mut target = device(1);
+    let mut loopback = address(1);
+    loopback.ip = Ipv4Addr::new(127, 0, 0, 2);
+    project(&mut target, &OperationKind::AddIpv4(loopback));
+    assert_eq!(target.addresses.last().unwrap().scope, 0);
 }

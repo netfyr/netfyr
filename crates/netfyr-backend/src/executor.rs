@@ -1,23 +1,33 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use libc::{IFA_F_DEPRECATED, IFA_F_PERMANENT, IFA_F_SECONDARY, RT_SCOPE_HOST};
+use libc::{IFA_F_DEPRECATED, IFA_F_PERMANENT, IFA_F_SECONDARY};
 use netfyr_state::plan::{
     AddressObservation, DeviceObservation, Diagnostic, InterfaceId, Ipv4Address, NamespaceId,
     Observation, Operation, OperationKind, StateDiff,
 };
 use netfyr_state::{SchemaRegistry, Source, State, Value};
 
-use crate::linux::LinuxTransport;
+use crate::linux::{
+    ExpectedIpv4Routes, Ipv4Check, Ipv4Precondition, Ipv4Projection, LinuxTransport,
+};
 use crate::{
     ApplyReport, BackendError, BackendErrorKind, DryRunReport, ETHERNET, FailedOperation,
-    OperationContext, PlannedOperation, PlannedStatus, SkipReason, SkippedOperation,
+    NetworkBackend, OperationContext, PlannedOperation, PlannedStatus, SkipReason,
+    SkippedOperation,
 };
 
 type IoFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MtuCheck {
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) ipv6_mtu: u32,
+    pub(crate) desired: u32,
+}
 
 pub(crate) trait Io {
     fn namespace(&self) -> NamespaceId;
@@ -26,6 +36,53 @@ pub(crate) trait Io {
         &'a mut self,
         target: &'a InterfaceId,
     ) -> IoFuture<'a, Result<(), BackendError>>;
+    // A successful check also confirms that the target still has this identity.
+    fn check_partial_mtu<'a>(
+        &'a mut self,
+        target: &'a InterfaceId,
+        _expected: u32,
+        _desired: u32,
+    ) -> IoFuture<'a, Result<MtuCheck, BackendError>> {
+        Box::pin(async move { Err(mtu_dependencies_unavailable(target)) })
+    }
+    fn verify_partial_mtu<'a>(
+        &'a mut self,
+        target: &'a InterfaceId,
+        _check: &'a MtuCheck,
+    ) -> IoFuture<'a, Result<(), BackendError>> {
+        Box::pin(async move { Err(mtu_dependencies_unavailable(target)) })
+    }
+    fn check_partial_ipv4<'a>(
+        &'a mut self,
+        device: &'a DeviceObservation,
+        kind: &'a OperationKind,
+        _remaining: &'a [Operation],
+        _projection: Option<&'a mut Option<Ipv4Projection>>,
+        _withdrawn_broadcasts: &'a BTreeSet<Ipv4Addr>,
+    ) -> IoFuture<'a, Result<Ipv4Check, BackendError>> {
+        Box::pin(async move {
+            Err(BackendError::new(
+                BackendErrorKind::UnsupportedOperation,
+                format!(
+                    "{}: backend cannot validate {} dependencies",
+                    device.identity.name,
+                    kind.kind_name()
+                ),
+            ))
+        })
+    }
+    fn verify_partial_ipv4<'a>(
+        &'a mut self,
+        target: &'a InterfaceId,
+        _check: &'a Ipv4Check,
+    ) -> IoFuture<'a, Result<(), BackendError>> {
+        Box::pin(async move {
+            Err(BackendError::new(
+                BackendErrorKind::UnsupportedOperation,
+                format!("{}: backend cannot verify IPv4 route effects", target.name),
+            ))
+        })
+    }
     // Writes without checking identity; confirm_identity must precede it.
     fn execute<'a>(
         &'a mut self,
@@ -46,6 +103,30 @@ impl Io for LinuxTransport {
         target: &'a InterfaceId,
     ) -> IoFuture<'a, Result<(), BackendError>> {
         Box::pin(LinuxTransport::confirm_identity(self, target))
+    }
+    fn check_partial_ipv4<'a>(
+        &'a mut self,
+        device: &'a DeviceObservation,
+        kind: &'a OperationKind,
+        remaining: &'a [Operation],
+        projection: Option<&'a mut Option<Ipv4Projection>>,
+        withdrawn_broadcasts: &'a BTreeSet<Ipv4Addr>,
+    ) -> IoFuture<'a, Result<Ipv4Check, BackendError>> {
+        Box::pin(LinuxTransport::check_partial_ipv4(
+            self,
+            device,
+            kind,
+            remaining,
+            projection,
+            withdrawn_broadcasts,
+        ))
+    }
+    fn verify_partial_ipv4<'a>(
+        &'a mut self,
+        target: &'a InterfaceId,
+        check: &'a Ipv4Check,
+    ) -> IoFuture<'a, Result<(), BackendError>> {
+        Box::pin(LinuxTransport::verify_partial_ipv4(self, target, check))
     }
     fn execute<'a>(
         &'a mut self,
@@ -81,6 +162,23 @@ pub(crate) fn failed_report(diff: &StateDiff, failure: BackendError) -> ApplyRep
     report
 }
 
+pub(crate) fn partial_request_failed(diff: &StateDiff, error: BackendError) -> ApplyReport {
+    ApplyReport {
+        skipped: diff
+            .operations
+            .iter()
+            .enumerate()
+            .map(|(index, op)| SkippedOperation {
+                context: OperationContext::new(index, op),
+                reason: SkipReason::PreflightFailed,
+            })
+            .collect(),
+        diagnostics: diff.diagnostics.clone(),
+        request_error: Some(error),
+        ..ApplyReport::default()
+    }
+}
+
 pub(crate) fn preview_report(diff: &StateDiff, report: ApplyReport) -> DryRunReport {
     let mut operations: Vec<_> = report
         .succeeded
@@ -113,12 +211,208 @@ pub(crate) async fn apply_plan(
     diff: &StateDiff,
     cancelled: &dyn Fn() -> bool,
 ) -> ApplyReport {
-    run(io, diff, false, cancelled).await
+    run(io, diff, None, false, None, cancelled).await
 }
 
 pub(crate) async fn preview_plan(io: &mut impl Io, diff: &StateDiff) -> DryRunReport {
-    let report = run(io, diff, true, &|| false).await;
+    let report = run(io, diff, None, true, None, &|| false).await;
     preview_report(diff, report)
+}
+
+pub(crate) async fn apply_partial_plan(
+    io: &mut impl Io,
+    target: &InterfaceId,
+    diff: &StateDiff,
+    cancelled: &dyn Fn() -> bool,
+) -> ApplyReport {
+    let mut checks = PartialChecks::default();
+    let projected = run(io, diff, Some(target), true, Some(&mut checks), &|| false).await;
+    let preview = preview_report(diff, projected);
+    if let Some(report) = preflight_failure(preview) {
+        return report;
+    }
+    run(io, diff, Some(target), false, Some(&mut checks), cancelled).await
+}
+
+pub(crate) async fn preview_partial_plan(
+    io: &mut impl Io,
+    target: &InterfaceId,
+    diff: &StateDiff,
+) -> DryRunReport {
+    let report = run(io, diff, Some(target), true, None, &|| false).await;
+    preview_report(diff, report)
+}
+
+pub(crate) fn preflight_failure(preview: DryRunReport) -> Option<ApplyReport> {
+    (!preview.is_success()).then(|| ApplyReport {
+        failed: preview.failed,
+        skipped: preview
+            .operations
+            .into_iter()
+            .filter_map(|entry| {
+                let reason = match entry.status {
+                    PlannedStatus::Write => SkipReason::PreflightFailed,
+                    PlannedStatus::Skip(reason) => reason,
+                    PlannedStatus::Fail => return None,
+                };
+                Some(SkippedOperation {
+                    context: entry.context,
+                    reason,
+                })
+            })
+            .collect(),
+        diagnostics: preview.diagnostics,
+        request_error: preview.request_error,
+        ..ApplyReport::default()
+    })
+}
+
+fn mtu_dependencies_unavailable(target: &InterfaceId) -> BackendError {
+    BackendError::new(
+        BackendErrorKind::UnsupportedOperation,
+        format!("{}: backend cannot validate MTU dependencies", target.name),
+    )
+}
+
+fn check_partial_scope(target: &InterfaceId, diff: &StateDiff) -> Result<(), BackendError> {
+    for (index, op) in diff.operations.iter().enumerate() {
+        if op.target != *target
+            || !matches!(op.kind, OperationKind::SetMtu(_)) && op.kind.ipv4_address().is_none()
+        {
+            return Err(BackendError::new(
+                BackendErrorKind::UnsupportedOperation,
+                "partial updates support only MTU and IPv4 addresses on the selected interface",
+            )
+            .at(&OperationContext::new(index, op)));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn validate_partial<B: NetworkBackend + ?Sized>(
+    backend: &B,
+    target: &InterfaceId,
+    diff: &StateDiff,
+) -> Result<(), BackendError> {
+    check_partial_scope(target, diff)?;
+    if !backend.supported_entities().contains(&ETHERNET) {
+        return Err(BackendError::new(
+            BackendErrorKind::UnsupportedEntityType,
+            format!("{}: backend cannot manage Ethernet devices", target.name),
+        ));
+    }
+    if !diff.operations.is_empty() {
+        return Err(BackendError::new(
+            BackendErrorKind::UnsupportedOperation,
+            format!(
+                "{}: backend cannot validate partial update dependencies",
+                target.name
+            ),
+        ));
+    }
+    let observation = backend.query_all().await?;
+    let position = locate(&observation, target, backend.namespace())?;
+    check_partial_preconditions(&observation.devices[position], diff)?;
+    Ok(())
+}
+
+fn check_partial_preconditions(
+    device: &DeviceObservation,
+    diff: &StateDiff,
+) -> Result<(), BackendError> {
+    let incomplete = || {
+        BackendError::new(
+            BackendErrorKind::QueryFailed,
+            format!(
+                "{}: incomplete IPv4 address observation",
+                device.identity.name
+            ),
+        )
+    };
+    if let Some(preconditions) = &diff.partial_preconditions {
+        if preconditions.target != device.identity {
+            return Err(BackendError::new(
+                BackendErrorKind::StaleState,
+                format!(
+                    "Partial plan targets a different interface than {}. Plan again",
+                    device.identity.name
+                ),
+            ));
+        }
+        if let Some(mtu) = preconditions.mtu {
+            if device.state.fields.get("mtu") != Some(&Value::U64(u64::from(mtu))) {
+                return Err(BackendError::new(
+                    BackendErrorKind::StaleState,
+                    format!(
+                        "MTU on {} changed after planning. Plan again",
+                        device.identity.name
+                    ),
+                ));
+            }
+        }
+        if let Some(snapshot) = &preconditions.addresses {
+            if !device.addresses_complete {
+                return Err(incomplete());
+            }
+            let elapsed = device
+                .observed_at
+                .saturating_duration_since(snapshot.observed_at);
+            if !address_inventories_match(
+                snapshot.addresses.iter(),
+                device.addresses.iter(),
+                elapsed,
+            ) {
+                return Err(BackendError::new(
+                    BackendErrorKind::StaleState,
+                    format!(
+                        "IPv4 address inventory on {} changed after planning. Plan again",
+                        device.identity.name
+                    ),
+                ));
+            }
+        }
+        return Ok(());
+    }
+    // Plans supplied directly by backend callers can still carry the prior
+    // address field change and per-operation group preconditions.
+    let Some(change) = diff
+        .changes
+        .iter()
+        .find(|change| change.target == device.identity && change.field == "ipv4.addresses")
+    else {
+        return Ok(());
+    };
+    if !device.addresses_complete {
+        return Err(incomplete());
+    }
+    let Some(Value::List(old)) = &change.old else {
+        return Err(incomplete());
+    };
+    let expected = old
+        .iter()
+        .map(|value| match value {
+            Value::Map(fields) => match fields.get("ip") {
+                Some(Value::IpNetwork((IpAddr::V4(ip), prefix))) => Ok((*ip, *prefix)),
+                _ => Err(incomplete()),
+            },
+            _ => Err(incomplete()),
+        })
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let actual = device
+        .addresses
+        .iter()
+        .map(|entry| (entry.address.ip, entry.address.prefix_len))
+        .collect::<BTreeSet<_>>();
+    if actual != expected {
+        return Err(BackendError::new(
+            BackendErrorKind::StaleState,
+            format!(
+                "IPv4 address membership on {} changed after planning. Plan again",
+                device.identity.name
+            ),
+        ));
+    }
+    Ok(())
 }
 
 // `None` is a read-only field assignment, which is skipped rather than written.
@@ -282,10 +576,32 @@ fn address_matches(
     expected.address.same_identity(&actual.address)
         && expected.scope == actual.scope
         && expected.peer == actual.peer
+        && expected.broadcast == actual.broadcast
+        && expected.prefix_metric == actual.prefix_metric
         && (expected.flags & !IFA_F_DEPRECATED) == (actual.flags & !IFA_F_DEPRECATED)
         && deprecation_matches
         && lifetime_matches(valid, actual_valid, elapsed)
         && lifetime_matches(preferred, actual_preferred, elapsed)
+}
+
+fn address_inventories_match<'a>(
+    expected: impl Iterator<Item = &'a AddressObservation>,
+    actual: impl Iterator<Item = &'a AddressObservation>,
+    elapsed: Duration,
+) -> bool {
+    let mut expected: Vec<_> = expected.collect();
+    let mut actual: Vec<_> = actual.collect();
+    if expected.len() != actual.len() {
+        return false;
+    }
+    // A stable sort groups addresses without disturbing their relative
+    // order within each prefix. Linux may reorder independent groups.
+    expected.sort_by_key(|entry| entry.kernel_group());
+    actual.sort_by_key(|entry| entry.kernel_group());
+    expected
+        .into_iter()
+        .zip(actual)
+        .all(|(old, new)| address_matches(old, new, elapsed))
 }
 
 #[derive(Clone)]
@@ -557,16 +873,13 @@ fn project(device: &mut DeviceObservation, kind: &OperationKind) {
                 .addresses
                 .iter()
                 .any(|entry| entry.kernel_group() == addr.group());
-            let scope = if addr.ip.is_loopback() {
-                RT_SCOPE_HOST
-            } else {
-                0
-            };
             device.addresses.push(AddressObservation {
                 address: addr.clone(),
                 flags: lifetime_flags(addr) | if secondary { IFA_F_SECONDARY } else { 0 },
-                scope,
+                scope: 0,
                 peer: None,
+                broadcast: Ipv4Addr::UNSPECIFIED,
+                prefix_metric: 0,
             });
         }
         OperationKind::ReplaceIpv4(addr) => {
@@ -628,10 +941,53 @@ fn cancelled_error(message: &str) -> BackendError {
     BackendError::new(BackendErrorKind::ApplyFailed, message)
 }
 
+enum WriteCheck {
+    Mtu(MtuCheck),
+    Ipv4(Ipv4Check),
+}
+
+enum WritePrecondition {
+    Mtu(MtuCheck),
+    Ipv4(Ipv4Precondition),
+}
+
+#[derive(Default)]
+struct PartialChecks {
+    writes: HashMap<usize, WritePrecondition>,
+    // Retain one complete route inventory. Each verified write advances it.
+    routes: Option<ExpectedIpv4Routes>,
+}
+
+impl PartialChecks {
+    fn record(&mut self, index: usize, check: &WriteCheck) {
+        let expected = match check {
+            WriteCheck::Mtu(check) => WritePrecondition::Mtu(check.clone()),
+            WriteCheck::Ipv4(check) => {
+                if self.routes.is_none() {
+                    self.routes = check.before_routes();
+                }
+                WritePrecondition::Ipv4(check.precondition())
+            }
+        };
+        self.writes.insert(index, expected);
+    }
+
+    fn matches(&self, index: usize, check: &WriteCheck) -> bool {
+        match (self.writes.get(&index), check) {
+            (Some(WritePrecondition::Mtu(expected)), WriteCheck::Mtu(actual)) => actual == expected,
+            (Some(WritePrecondition::Ipv4(expected)), WriteCheck::Ipv4(actual)) => {
+                actual.matches_precondition(expected, self.routes.as_ref())
+            }
+            _ => false,
+        }
+    }
+}
+
 struct Execution<'a, I: Io> {
     io: &'a mut I,
     diff: &'a StateDiff,
     preview: bool,
+    partial: bool,
     namespace: NamespaceId,
     schema: SchemaRegistry,
     groups: HashMap<GroupKey, ExpectedGroup>,
@@ -639,6 +995,38 @@ struct Execution<'a, I: Io> {
     // Valid until the next write; preview projects onto it instead.
     current: Option<Observation>,
     diagnostics: Vec<Diagnostic>,
+    checks: Option<&'a mut PartialChecks>,
+    ipv4_projection: Option<Ipv4Projection>,
+    withdrawn_broadcasts: BTreeSet<Ipv4Addr>,
+}
+
+fn expected_mtu(diff: &StateDiff, device: &DeviceObservation) -> Result<u32, BackendError> {
+    let target = &device.identity;
+    let current = device
+        .state
+        .fields
+        .get("mtu")
+        .and_then(|value| match value {
+            Value::U64(value) => u32::try_from(*value).ok(),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            BackendError::new(
+                BackendErrorKind::QueryFailed,
+                format!("{}: current MTU is unavailable", target.name),
+            )
+        })?;
+    if diff.changes.iter().any(|change| {
+        change.target == *target
+            && change.field == "mtu"
+            && change.old != Some(Value::U64(u64::from(current)))
+    }) {
+        return Err(BackendError::new(
+            BackendErrorKind::StaleState,
+            format!("MTU on {} changed after planning. Plan again", target.name),
+        ));
+    }
+    Ok(current)
 }
 
 impl<I: Io> Execution<'_, I> {
@@ -686,6 +1074,65 @@ impl<I: Io> Execution<'_, I> {
             return Ok(Some(SkipReason::AlreadySatisfied));
         }
         check_cascade(self.diff, index, &device, &kind, &self.eligible)?;
+        let write_check = if self.partial {
+            let (resource, checked) = match kind {
+                OperationKind::SetMtu(desired) => {
+                    let checked = match expected_mtu(self.diff, &device) {
+                        Ok(current) => {
+                            self.io
+                                .check_partial_mtu(&op.target, current, desired)
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    ("MTU", checked.map(WriteCheck::Mtu))
+                }
+                _ => (
+                    "IPv4 route",
+                    self.io
+                        .check_partial_ipv4(
+                            &device,
+                            &kind,
+                            &self.diff.operations[index + 1..],
+                            self.preview.then_some(&mut self.ipv4_projection),
+                            &self.withdrawn_broadcasts,
+                        )
+                        .await
+                        .map(WriteCheck::Ipv4),
+                ),
+            };
+            let check = checked.map_err(|mut error| {
+                if !self.preview && error.kind != BackendErrorKind::StaleState {
+                    error.kind = BackendErrorKind::StaleState;
+                    error.message = format!(
+                        "Could not confirm {resource} dependencies on {} after validation ({}). Plan again",
+                        op.target.name, error.message
+                    );
+                }
+                error
+            })?;
+            let diagnostics = match &check {
+                WriteCheck::Mtu(check) => &check.diagnostics,
+                WriteCheck::Ipv4(check) => &check.diagnostics,
+            };
+            if let Some(checks) = &mut self.checks {
+                if self.preview {
+                    checks.record(index, &check);
+                } else if !checks.matches(index, &check) {
+                    return Err(BackendError::new(
+                        BackendErrorKind::StaleState,
+                        format!(
+                            "{resource} dependencies on {} changed after validation. Plan again",
+                            op.target.name
+                        ),
+                    ));
+                }
+            }
+            self.diagnostics.extend(diagnostics.iter().cloned());
+            Some(check)
+        } else {
+            None
+        };
         let mut predicted = device.clone();
         if self.preview {
             rebase_lifetimes(&mut predicted, Instant::now());
@@ -698,7 +1145,9 @@ impl<I: Io> Execution<'_, I> {
                 return Err(cancelled_error("plan execution cancelled before write"));
             }
             self.current = None;
-            self.io.confirm_identity(&op.target).await?;
+            if !matches!(&write_check, Some(WriteCheck::Mtu(_))) {
+                self.io.confirm_identity(&op.target).await?;
+            }
             if cancelled() {
                 return Err(cancelled_error("plan execution cancelled before write"));
             }
@@ -709,6 +1158,74 @@ impl<I: Io> Execution<'_, I> {
                 predicted = self
                     .verify_address_write(index, op, &kind, addr, predicted)
                     .await?;
+            }
+            let result = match &write_check {
+                Some(WriteCheck::Mtu(check)) => self
+                    .io
+                    .verify_partial_mtu(&op.target, check)
+                    .await
+                    .map_err(|cause| {
+                        unconfirmed(
+                            "MTU write acknowledged but effects could not be confirmed",
+                            cause,
+                        )
+                    }),
+                Some(WriteCheck::Ipv4(check)) => self
+                    .io
+                    .verify_partial_ipv4(&op.target, check)
+                    .await
+                    .map_err(|cause| {
+                        unconfirmed(
+                            "IPv4 write acknowledged but its dependencies could not be confirmed",
+                            cause,
+                        )
+                    }),
+                None => Ok(()),
+            };
+            result?;
+            if matches!(&write_check, Some(WriteCheck::Mtu(_)))
+                && self
+                    .diff
+                    .partial_preconditions
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.addresses.is_some())
+            {
+                let after = self.observe().await.map_err(|cause| {
+                    unconfirmed(
+                        "MTU write acknowledged but addresses could not be re-observed",
+                        cause,
+                    )
+                })?;
+                let actual = &after.devices[locate(after, &op.target, namespace)?];
+                if !actual.addresses_complete {
+                    return Err(BackendError::new(
+                        BackendErrorKind::OutcomeUnknown,
+                        "MTU write acknowledged but the IPv4 address inventory is incomplete",
+                    ));
+                }
+                let elapsed = actual
+                    .observed_at
+                    .saturating_duration_since(predicted.observed_at);
+                if !address_inventories_match(
+                    predicted.addresses.iter(),
+                    actual.addresses.iter(),
+                    elapsed,
+                ) {
+                    return Err(BackendError::new(
+                        BackendErrorKind::StaleState,
+                        "The kernel acknowledged the MTU write. IPv4 addresses changed before verification. Plan again",
+                    ));
+                }
+            }
+        }
+        if let Some(WriteCheck::Ipv4(check)) = write_check {
+            self.withdrawn_broadcasts
+                .extend(check.withdrawn_broadcasts());
+            if !self.preview {
+                if let (Some(checks), Some(routes)) = (&mut self.checks, check.into_after_routes())
+                {
+                    checks.routes = Some(routes);
+                }
             }
         }
         if let Some(diagnostic) = collateral(&device, &kind) {
@@ -752,6 +1269,19 @@ impl<I: Io> Execution<'_, I> {
                 "write acknowledged but the address inventory is incomplete",
             ));
         }
+        if self.partial
+            && self
+                .diff
+                .partial_preconditions
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.mtu.is_some())
+            && actual.state.fields.get("mtu") != predicted.state.fields.get("mtu")
+        {
+            return Err(BackendError::new(
+                BackendErrorKind::StaleState,
+                "The kernel acknowledged the IPv4 write. MTU changed before verification. Plan again",
+            ));
+        }
         let key = GroupKey::new(op, addr)?;
         let mut expected = group_addresses(&predicted, &key);
         let actual_group = group_addresses(actual, &key);
@@ -784,16 +1314,27 @@ impl<I: Io> Execution<'_, I> {
             addresses: expected,
             observed_at: predicted.observed_at,
         };
-        let outside_survives = predicted
-            .addresses
-            .iter()
-            .filter(|entry| !key.contains(&entry.address))
-            .all(|entry| {
+        let outside_group = |entry: &&AddressObservation| !key.contains(&entry.address);
+        let outside_survives = if self.partial {
+            address_inventories_match(
+                predicted.addresses.iter().filter(outside_group),
+                actual.addresses.iter().filter(outside_group),
                 actual
-                    .addresses
-                    .iter()
-                    .any(|other| entry.address.same_identity(&other.address))
-            });
+                    .observed_at
+                    .saturating_duration_since(predicted.observed_at),
+            )
+        } else {
+            predicted
+                .addresses
+                .iter()
+                .filter(outside_group)
+                .all(|entry| {
+                    actual
+                        .addresses
+                        .iter()
+                        .any(|other| entry.address.same_identity(&other.address))
+                })
+        };
         if !group_matches(&expected, &actual_group, actual.observed_at) || !outside_survives {
             return Err(BackendError::new(
                 BackendErrorKind::StaleState,
@@ -809,24 +1350,59 @@ impl<I: Io> Execution<'_, I> {
 async fn run(
     io: &mut impl Io,
     diff: &StateDiff,
+    partial_target: Option<&InterfaceId>,
     preview: bool,
+    checks: Option<&mut PartialChecks>,
     cancelled: &dyn Fn() -> bool,
 ) -> ApplyReport {
     let namespace = io.namespace();
+    let current = if let Some(target) = partial_target {
+        if let Err(error) = check_partial_scope(target, diff) {
+            return partial_request_failed(diff, error);
+        }
+        match io.inventory().await.and_then(|observation| {
+            let position = locate(&observation, target, namespace)?;
+            check_partial_preconditions(&observation.devices[position], diff)?;
+            Ok(observation)
+        }) {
+            Ok(observation) => Some(observation),
+            Err(error) => return partial_request_failed(diff, error),
+        }
+    } else {
+        None
+    };
     let mut execution = Execution {
         io,
         diff,
         preview,
+        partial: partial_target.is_some(),
         namespace,
         schema: SchemaRegistry::new(),
         groups: HashMap::new(),
         eligible: vec![false; diff.operations.len()],
         current: None,
         diagnostics: diff.diagnostics.clone(),
+        checks,
+        ipv4_projection: None,
+        withdrawn_broadcasts: BTreeSet::new(),
     };
+    if let Some(observation) = current {
+        execution.absorb(&observation);
+        execution.current = Some(observation);
+    }
     let mut report = ApplyReport::default();
+    let mut stale_at = None;
     for (index, op) in diff.operations.iter().enumerate() {
         let context = OperationContext::new(index, op);
+        if let Some(operation) = stale_at {
+            report.skipped.push(SkippedOperation {
+                context,
+                reason: SkipReason::DependencyFailed {
+                    operations: vec![operation],
+                },
+            });
+            continue;
+        }
         if op.depends_on.iter().any(|dependency| *dependency >= index) {
             report.failed.push(FailedOperation {
                 context,
@@ -860,7 +1436,20 @@ async fn run(
                     None => report.succeeded.push(context),
                 }
             }
-            Err(error) => report.failed.push(FailedOperation { context, error }),
+            Err(error) => {
+                // Every remaining partial write depends on the original
+                // single-device plan still matching the observed state.
+                if execution.partial
+                    && !preview
+                    && matches!(
+                        error.kind,
+                        BackendErrorKind::StaleState | BackendErrorKind::OutcomeUnknown
+                    )
+                {
+                    stale_at = Some(index);
+                }
+                report.failed.push(FailedOperation { context, error });
+            }
         }
     }
     report.diagnostics = execution.diagnostics;

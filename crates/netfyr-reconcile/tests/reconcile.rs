@@ -681,6 +681,8 @@ fn managed_addresses_require_complete_inventory_and_valid_lifetimes() {
         flags: 0,
         scope: 0,
         peer: None,
+        broadcast: Ipv4Addr::UNSPECIFIED,
+        prefix_metric: 0,
     };
     assert!(matches!(
         reconcile(
@@ -716,6 +718,8 @@ fn omitted_forever_lifetimes_do_not_replace_observed_forever_address() {
         flags: 0,
         scope: 0,
         peer: None,
+        broadcast: Ipv4Addr::UNSPECIFIED,
+        prefix_metric: 0,
     };
     let plan = reconcile(
         &[contribution(address_fields(vec![address(
@@ -751,12 +755,16 @@ fn group_operations_have_snapshot_and_a_complete_dependency_chain() {
             flags: 0,
             scope: 0,
             peer: None,
+            broadcast: Ipv4Addr::UNSPECIFIED,
+            prefix_metric: 0,
         },
         AddressObservation {
             address: first.clone(),
             flags: 0,
             scope: 0,
             peer: None,
+            broadcast: Ipv4Addr::UNSPECIFIED,
+            prefix_metric: 0,
         },
     ];
     let plan = reconcile(
@@ -801,12 +809,16 @@ fn address_dependencies_account_for_prepended_scalar_operations() {
             flags: 0,
             scope: 0,
             peer: None,
+            broadcast: Ipv4Addr::UNSPECIFIED,
+            prefix_metric: 0,
         },
         AddressObservation {
             address: first.clone(),
             flags: 0,
             scope: 0,
             peer: None,
+            broadcast: Ipv4Addr::UNSPECIFIED,
+            prefix_metric: 0,
         },
     ];
     let mut fields = address_fields(vec![
@@ -1248,6 +1260,8 @@ fn explicit_empty_address_list_attributes_removals_to_its_contribution() {
         flags: 0,
         scope: 0,
         peer: None,
+        broadcast: Ipv4Addr::UNSPECIFIED,
+        prefix_metric: 0,
     }];
     let plan = reconcile(
         &[contribution(address_fields(vec![]))],
@@ -1356,6 +1370,8 @@ fn observed_addresses_alone_do_not_trigger_address_planning() {
             flags: 0,
             scope: 254,
             peer: Some(Ipv4Addr::new(198, 51, 100, 10)),
+            broadcast: Ipv4Addr::UNSPECIFIED,
+            prefix_metric: 0,
         }],
         true,
     );
@@ -1393,6 +1409,8 @@ fn rejects_peer_or_scope_groups_that_backend_cannot_rebuild_safely() {
         flags: 0,
         scope: 0,
         peer: Some(Ipv4Addr::new(198, 51, 100, 10)),
+        broadcast: Ipv4Addr::UNSPECIFIED,
+        prefix_metric: 0,
     };
     assert!(matches!(
         reconcile(
@@ -1427,12 +1445,16 @@ fn rebuild_refuses_to_drop_address_flags_it_cannot_re_add() {
                 flags: flags[0],
                 scope: 0,
                 peer: None,
+                broadcast: Ipv4Addr::UNSPECIFIED,
+                prefix_metric: 0,
             },
             AddressObservation {
                 address: ip(10),
                 flags: flags[1] | IFA_F_SECONDARY,
                 scope: 0,
                 peer: None,
+                broadcast: Ipv4Addr::UNSPECIFIED,
+                prefix_metric: 0,
             },
         ]
     };
@@ -1583,6 +1605,8 @@ fn renders_every_operation_with_its_arguments() {
             flags: 0,
             scope: 0,
             peer: None,
+            broadcast: Ipv4Addr::UNSPECIFIED,
+            prefix_metric: 0,
         })
         .collect();
     let mut fields = address_fields(vec![
@@ -1696,6 +1720,8 @@ fn observed_address(ip: Ipv4Addr) -> AddressObservation {
         flags: 0x80,
         scope: 0,
         peer: None,
+        broadcast: Ipv4Addr::UNSPECIFIED,
+        prefix_metric: 0,
     }
 }
 
@@ -1745,6 +1771,9 @@ fn partial_mtu_preserves_omitted_addresses_and_empty_ipv4_map() {
         .insert("ipv4".into(), Value::Map(IndexMap::new()));
     let empty_map = partial(&[], &request, &observed).unwrap();
     assert_eq!(empty_map.diff(), omitted.diff());
+    let saved = empty_map.diff().partial_preconditions.as_ref().unwrap();
+    assert_eq!(saved.mtu, Some(1500));
+    assert!(saved.addresses.is_none());
     assert_eq!(
         render_json(&empty_map)["partial_update"]["fields"]["ipv4"],
         serde_json::json!({}),
@@ -1794,6 +1823,14 @@ fn partial_empty_list_explains_each_retained_address_without_operations() {
     )
     .unwrap();
     assert!(plan.diff().operations.is_empty());
+    assert!(plan.diff().changes.is_empty());
+    let saved = plan.diff().partial_preconditions.as_ref().unwrap();
+    assert_eq!(saved.target, observed.devices[0].identity);
+    assert_eq!(saved.mtu, None);
+    assert_eq!(
+        saved.addresses.as_ref().unwrap().addresses,
+        observed.devices[0].addresses
+    );
     assert_eq!(
         render_json(&plan)["diagnostics"],
         serde_json::json!([
