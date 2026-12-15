@@ -104,6 +104,23 @@ impl Io for LinuxTransport {
     ) -> IoFuture<'a, Result<(), BackendError>> {
         Box::pin(LinuxTransport::confirm_identity(self, target))
     }
+    fn check_partial_mtu<'a>(
+        &'a mut self,
+        target: &'a InterfaceId,
+        expected: u32,
+        desired: u32,
+    ) -> IoFuture<'a, Result<MtuCheck, BackendError>> {
+        Box::pin(LinuxTransport::check_partial_mtu(
+            self, target, expected, desired,
+        ))
+    }
+    fn verify_partial_mtu<'a>(
+        &'a mut self,
+        target: &'a InterfaceId,
+        check: &'a MtuCheck,
+    ) -> IoFuture<'a, Result<(), BackendError>> {
+        Box::pin(LinuxTransport::verify_partial_mtu(self, target, check))
+    }
     fn check_partial_ipv4<'a>(
         &'a mut self,
         device: &'a DeviceObservation,

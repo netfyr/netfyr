@@ -1,6 +1,8 @@
 // The worker enters its namespace before this transport opens sockets.
 
 mod ipv4_routes;
+mod mtu;
+mod topology;
 
 pub(crate) use ipv4_routes::{ExpectedIpv4Routes, Ipv4Check, Ipv4Precondition, Ipv4Projection};
 
@@ -172,6 +174,8 @@ pub(crate) struct LinuxTransport {
     invalidated: Option<&'static str>,
     address_messages: HashMap<(u32, Ipv4Addr, u8), AddressMessage>,
     controlled_links: HashSet<u32>,
+    #[cfg(feature = "mtu-topology-bpf")]
+    mtu_topology: Option<topology::AdjacencyObserver>,
     initialization_diagnostics: Vec<Diagnostic>,
 }
 
@@ -244,6 +248,8 @@ impl LinuxTransport {
             invalidated: None,
             address_messages: HashMap::new(),
             controlled_links: HashSet::new(),
+            #[cfg(feature = "mtu-topology-bpf")]
+            mtu_topology: None,
             initialization_diagnostics,
         })
     }
