@@ -43,10 +43,12 @@ make clippy                    # lint
 make hooks                     # install the git hooks (do this once)
 ```
 
-`make hooks` needs [pre-commit](https://pre-commit.com) on your `PATH`.
-The [hook configuration](.pre-commit-config.yaml) runs `cargo fmt --check` on
-commits that touch Rust and Clippy before pushes that touch Rust. An existing
-hook of either type still runs as `<hook>.legacy`.
+`make hooks` needs [pre-commit](https://pre-commit.com) and Python 3 on your
+`PATH`. The [hook configuration](.pre-commit-config.yaml) runs
+`cargo fmt --check` on commits that touch Rust, checks the spec declaration of
+every commit message, and runs Clippy before pushes that touch Rust. If you
+installed the hooks before the message check existed, run `make hooks` again.
+An existing hook of any of these types still runs as `<hook>.legacy`.
 
 ## Code conventions
 
@@ -91,8 +93,9 @@ parsing, validation, data structure invariants, and pure functions. They must no
 on external tools, network namespaces, or built binaries.
 
 Use Rust integration tests in a crate's `tests/` directory to exercise its public
-API. Host shell tests in `tests/*.sh` cover the build, repository conventions
-and shell runner.
+API. Host shell tests in `tests/*.sh` cover the build, repository conventions,
+the shell runner and the spec-reference checks. The spec-reference tests need
+Python 3, and the hook test needs pre-commit.
 
 For backend changes that affect Linux networking, build the backend probe and
 run the pytest acceptance suite in a disposable VM. The suite checks kernel
@@ -149,32 +152,7 @@ Use imperative subjects. Split work into commits that a reviewer can assess
 individually. Explain the problem, what changes and any compatibility limits
 in the commit messages and PR description.
 
-Put exactly one `Spec:` trailer in the final paragraph of each ordinary commit.
-End the PR description with a trailer block naming the same spec, even if the
-PR contains only exempt commits. Merge, revert, `fixup!`, `squash!` and
-`amend!` commits are exempt. Use the published path without `.md`. For
-repository-wide work, cite the applicable `meta/` spec.
-
-```
-Accept CIDR strings in reconciliation
-
-Library callers can supply an IPv4 address as a CIDR string. Match it
-to the equivalent typed address when planning changes.
-
-Spec: core/005-reconciliation
-```
-
-When a PR completes a feature, add `implements netfyr/specs#N` to the last
-non-exempt commit. Use the original spec publication PR number. For example,
-`Spec: core/004-network-backend` pairs with `implements netfyr/specs#17`.
-Preserve both lines when merging. Partial work uses the governing `Spec:`
-reference without a completion line. Top-level specs remain approved. See the
-[merged spec-reference rules](https://github.com/netfyr/specs/blob/main/workspace/009-spec-references-in-commits-and-pull-requests.md).
-
-Put the same qualified `implements` line in the completing PR description so
-SpecDoc can find it for [implementation feedback](https://specdoc.josie.cloud/spec-lifecycle/#learning-from-implementation-review).
-A follow-up PR for an already implemented feature can link its description
-the same way. For a regression with a known introducing commit, add
+For a regression with a known introducing commit, add
 `Fixes: HASH12 ("COMMIT SUBJECT")` to the fix commit, using the 12-character
 hash and subject of the commit that introduced the bug.
 
@@ -183,5 +161,99 @@ Before opening a PR, run `cargo fmt --check`, `cargo test`, `make test` and
 chat or separate review evidence. Update the affected documentation.
 
 Add a `CHANGELOG.md` entry under `## [Unreleased]` for behavior or
-compatibility changes that users or packagers would notice. Name the spec in
+compatibility changes that users or packagers would notice, including those
+from dependency updates. Leave out routine dependency refreshes and
+contributor-only maintenance. Name the governing spec's path, if any, in
 parentheses so readers can find the requirements behind the entry.
+
+### Declaring the spec
+
+End each commit message with exactly one declaration in its final paragraph,
+alongside any other trailers:
+
+- `Spec: <path>` for work that implements or changes a requirement. Use the
+  published path without `.md`, such as `core/005-reconciliation`. A
+  root-level top-level spec uses its slug, such as `netfyr-philosophy`.
+- `No-Spec: <reason>` for maintenance that preserves behavior and implements
+  no requirement, such as a spelling fix, formatting or a refactor. Give the
+  reason on the same line. Reviewers check that it matches the diff, and the
+  top-level rules still apply.
+
+```
+Accept CIDR strings in reconciliation
+
+Library callers can supply an IPv4 address as a CIDR string. Match it
+to the equivalent typed address when planning changes.
+
+Spec: core/005-reconciliation
+Signed-off-by: A U Thor <author@example.com>
+```
+
+```
+Correct a README spelling error
+
+No-Spec: Spelling only; behavior is unchanged
+Signed-off-by: A U Thor <author@example.com>
+```
+
+A `docs:` or `chore:` subject, `Spec: none` or the paths a change touches do
+not replace the declaration. Merge commits, commits made by `git revert`, and
+`fixup!`, `squash!` and `amend!` commits may omit it unless they contain a
+completion reference. A declaration they do carry is still checked.
+
+A PR advances at most one spec. Its commits referencing a spec all name that
+spec, and maintenance commits may accompany them. End the PR description with
+the same declaration: the governing spec, or `No-Spec: <reason>` when every
+declared commit is maintenance. A PR of exempt commits still needs one. The
+PR title does not count.
+
+### Completing a spec
+
+The commit that completes a feature spec also carries
+`Implements: netfyr/specs#N`. N is the PR that originally published the spec,
+not the number in its filename and not a later revision PR. When the commit
+reaches `main`, the board marks the spec implemented. Take both lines from the
+board's metadata rather than looking the number up by hand:
+
+```sh
+# Spec: core/004-network-backend
+scripts/spec-refs.py trailers --repo netfyr/specs core/004-network-backend
+# Spec: core/004-network-backend, then Implements: netfyr/specs#17
+scripts/spec-refs.py trailers --repo netfyr/specs --complete core/004-network-backend
+```
+
+Only one commit in a PR completes the spec, and it is the last commit that
+names it. Maintenance and exempt commits may follow it. Partial work carries
+`Spec:` alone. Top-level specs remain approved and never take `Implements:`.
+Put the same completion line in the completing PR description so SpecDoc can
+find it for [implementation feedback](https://specdoc.josie.cloud/spec-lifecycle/#learning-from-implementation-review).
+A description cannot claim a completion that no commit in the PR carries.
+
+The board scans the whole message for `implements #N` or
+`implements owner/repo#N`, in any letter case and with or without a colon.
+That includes the subject, prose, quoted examples and lines starting with `#`,
+and any of them can close a spec. Write a completion reference only as the
+trailer. A `No-Spec:` message cannot contain one. Keep both trailers when
+squashing or merging.
+
+### Checking and tracing references
+
+The `commit-msg` hook checks each message's format offline. CI checks every
+PR when it is opened, reopened, pushed to or edited. It resolves each spec
+path against netfyr/specs, confirms completion lines with the board and the
+publication PR, and compares the description with the commits. To run the
+same checks before pushing:
+
+```sh
+scripts/spec-refs.py check-msg MESSAGE_FILE
+scripts/spec-refs.py check-pr --verify --description DESCRIPTION_FILE origin/main..HEAD
+```
+
+To list every commit that contributed to a spec, partial and completing work
+alike, search for its exact trailer:
+
+```sh
+git log --grep='^Spec: core/004-network-backend$'
+```
+
+See the [merged spec-reference rules](https://github.com/netfyr/specs/blob/main/workspace/009-spec-references-in-commits-and-pull-requests.md).

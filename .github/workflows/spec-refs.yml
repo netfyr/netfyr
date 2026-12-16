@@ -1,0 +1,41 @@
+name: Spec references
+
+# The description can change after the PR opens, so edits are checked too.
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spec-refs-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check spec references
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Pin the published specs
+        run: |
+          set -euo pipefail
+          revision="$(git ls-remote https://github.com/netfyr/specs.git HEAD | cut -f1)"
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo "FAIL: cannot resolve the netfyr/specs revision" >&2; exit 1; }
+          echo "NETFYR_SPECS_RAW=https://raw.githubusercontent.com/netfyr/specs/$revision" >>"$GITHUB_ENV"
+      - name: Check commits and description
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          description="$RUNNER_TEMP/description.md"
+          printf '%s' "$PR_BODY" >"$description"
+          python3 scripts/spec-refs.py check-pr --verify --description "$description" "$BASE_SHA..$HEAD_SHA"
