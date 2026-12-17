@@ -104,24 +104,44 @@ def accept(event):
     return {"kind": "graph", "sha": sha, **args}
 
 
-def download(url):
-    # Only link to the artifact returned by upload-artifact for this run.
+def run_url():
     repo = os.environ["GITHUB_REPOSITORY"]
     run = os.environ["GITHUB_RUN_ID"]
-    prefix = f"https://github.com/{repo}/actions/runs/{run}/artifacts/"
-    match = re.fullmatch(re.escape(prefix) + r"([1-9][0-9]*)", url)
-    unavailable = "The graph download is unavailable."
-    if not match:
-        return unavailable
+    return f"https://github.com/{repo}/actions/runs/{run}"
+
+
+def artifact_id(url):
+    # Only link to artifacts returned by upload-artifact for this run.
+    match = re.fullmatch(re.escape(run_url()) + r"/artifacts/([1-9][0-9]*)", url)
+    return match[1] if match else None
+
+
+def artifact_expiry(url):
+    if not (aid := artifact_id(url)):
+        return None
     try:
-        artifact = api(f"actions/artifacts/{match[1]}")
-        if artifact["expired"] or (artifact.get("workflow_run") or {}).get("id") != int(run):
-            return unavailable
-        expires = datetime.fromisoformat(artifact["expires_at"]).astimezone(timezone.utc)
+        artifact = api(f"actions/artifacts/{aid}")
+        run = int(os.environ["GITHUB_RUN_ID"])
+        if artifact["expired"] or (artifact.get("workflow_run") or {}).get("id") != run:
+            return None
+        return datetime.fromisoformat(artifact["expires_at"]).astimezone(timezone.utc)
     except (OSError, ValueError, TypeError, KeyError):
-        return unavailable
-    return (f"[Download SVG and JSON]({url}) (GitHub sign-in required). "
-            f"Expires {expires:%Y-%m-%d at %H:%M UTC}.")
+        return None
+
+
+def downloads(svg_url, json_url, html_url):
+    svg_expiry = artifact_expiry(svg_url)
+    json_expiry = artifact_expiry(json_url)
+    if svg_expiry is None or json_expiry is None or svg_url == json_url:
+        return "The graph download is unavailable."
+    expires = min(svg_expiry, json_expiry)
+    diagram = f"The viewer is unavailable. [Open graph artifacts]({run_url()})."
+    if html_url and html_url not in (svg_url, json_url):
+        if html_expiry := artifact_expiry(html_url):
+            expires = min(expires, html_expiry)
+            diagram = f"[View diagram]({html_url})"
+    return (f"{diagram}\n\n"
+            f"GitHub sign-in required. Available until {expires:%Y-%m-%d at %H:%M UTC}.")
 
 
 def graph_message(request, generation):
@@ -141,8 +161,9 @@ def graph_message(request, generation):
         return "Graph generation failed or exceeded the job limit."
     message = json.loads(outputs["message"])
     if outputs.get("download") == "true":
-        link = download(outputs.get("artifact-url", ""))
-        return f"{message}\n\n{link}" if message else link
+        links = downloads(outputs.get("svg-url", ""), outputs.get("json-url", ""),
+                          outputs.get("html-url", ""))
+        return f"{message}\n\n{links}" if message else links
     return message
 
 

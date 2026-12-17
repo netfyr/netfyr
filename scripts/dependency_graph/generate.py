@@ -42,6 +42,8 @@ def generate(source, package, view, directory, out):
         message = render(analyze(source, package), view, directory)
         if (directory / "graph.svg").is_file():
             print("download=true", file=out)
+        if (directory / "graph.html").is_file():
+            print("preview=true", file=out)
     except RenderError as error:
         message = str(error)
     print(f"message={json.dumps(message)}", file=out)

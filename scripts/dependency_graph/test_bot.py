@@ -13,7 +13,9 @@ import generate
 import render
 
 SHA = "a" * 40
-URL = "https://github.com/example/project/actions/runs/57/artifacts/381"
+SVG_URL = "https://github.com/example/project/actions/runs/57/artifacts/381"
+JSON_URL = "https://github.com/example/project/actions/runs/57/artifacts/382"
+HTML_URL = "https://github.com/example/project/actions/runs/57/artifacts/383"
 
 
 class Commands(unittest.TestCase):
@@ -55,8 +57,9 @@ class Commands(unittest.TestCase):
             comments = [c for c in self.comments if c.get("updated_at", c["created_at"]) > since]
             first = (int(page) - 1) * 100
             return comments[first:first + 100]
-        if path == "actions/artifacts/381":
-            return dict(expired=False, expires_at="2027-01-02T14:05:01Z", workflow_run={"id": 57})
+        if path in ("actions/artifacts/381", "actions/artifacts/382", "actions/artifacts/383"):
+            minute = {"381": "06", "382": "05", "383": "04"}[path.rsplit("/", 1)[1]]
+            return dict(expired=False, expires_at=f"2027-01-02T14:{minute}:01Z", workflow_run={"id": 57})
         self.fail(f"Unexpected API call {path}")
 
     def test_new_pr_comment_only(self):
@@ -182,16 +185,28 @@ class Commands(unittest.TestCase):
         self.assertFalse(self.comments)
 
     @patch.dict(os.environ, GITHUB_REPOSITORY="example/project", GITHUB_RUN_ID="57")
-    def test_fork_download_uses_the_store_url_and_expiration(self):
+    def test_fork_reply_links_only_to_the_viewer_and_uses_the_earliest_expiry(self):
         self.event["comment"]["body"] = "/dependency-graph client full"
         request = bot.accept(self.event)
-        self.result["outputs"].update({"download": "true", "artifact-url": URL, "message": '""'})
+        self.result["outputs"].update({
+            "download": "true", "svg-url": SVG_URL, "json-url": JSON_URL,
+            "html-url": HTML_URL, "message": '""',
+        })
         bot.reply(self.event, request, self.result)
         body = self.comments[0]["body"]
-        for value in ("client", "full", URL, "2027-01-02", "14:05 UTC"):
+        for value in ("client", "full", f"[View diagram]({HTML_URL})", "2027-01-02 at 14:04 UTC"):
             self.assertIn(value, body)
-        for url in ("https://example.org", URL + ") @team", URL.replace("/57/", "/22/")):
-            self.assertNotIn(url, bot.download(url))
+        self.assertNotIn(SVG_URL, body)
+        self.assertNotIn(JSON_URL, body)
+        for url in ("https://example.org", SVG_URL + ") @team", SVG_URL.replace("/57/", "/22/"), JSON_URL):
+            self.assertEqual(bot.downloads(url, JSON_URL, HTML_URL), "The graph download is unavailable.")
+
+        for unavailable in ("", HTML_URL.replace("/57/", "/22/"), SVG_URL):
+            fallback = bot.downloads(SVG_URL, JSON_URL, unavailable)
+            self.assertIn("[Open graph artifacts](https://github.com/example/project/actions/runs/57)", fallback)
+            self.assertNotIn(SVG_URL, fallback)
+            self.assertNotIn(JSON_URL, fallback)
+            self.assertIn("2027-01-02 at 14:05 UTC", fallback)
 
     def test_failed_jobs_reply(self):
         request = bot.accept(self.event)
@@ -212,11 +227,11 @@ class Commands(unittest.TestCase):
     @patch.dict(os.environ, GITHUB_REPOSITORY="example/project", GITHUB_RUN_ID="57")
     def test_artifact_lookup_failure_is_reported(self):
         artifact = dict(expired=False, expires_at="2027-01-02T14:05:01Z", workflow_run={"id": 57})
-        self.github.side_effect = [
-            artifact | {"workflow_run": None}, artifact | {"expires_at": None}, TimeoutError(),
-        ]
-        for _ in range(3):
-            self.assertIn("unavailable", bot.download(URL))
+        for invalid in (artifact | {"workflow_run": None}, artifact | {"expires_at": None},
+                        artifact | {"expired": True}, TimeoutError()):
+            with self.subTest(invalid=invalid):
+                self.github.side_effect = [artifact, invalid]
+                self.assertEqual(bot.downloads(SVG_URL, JSON_URL, HTML_URL), "The graph download is unavailable.")
 
 
 class Isolation(unittest.TestCase):

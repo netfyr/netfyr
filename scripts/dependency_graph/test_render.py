@@ -81,8 +81,13 @@ class RenderTests(unittest.TestCase):
                 render.render(data, "full", self.output)
         run.assert_not_called()
 
-    @patch("render.subprocess.run", side_effect=subprocess.TimeoutExpired("dot", 60))
+    @patch("render.subprocess.run", side_effect=subprocess.TimeoutExpired("neato", 50))
     def test_timeout(self, run):
         with self.assertRaisesRegex(render.RenderError, "60 second"):
             render.render(json.dumps(fixture()).encode(), "full", self.output)
+        routed, straight = run.call_args_list
+        self.assertIn("-Gsplines=polyline", routed.args[0])
+        self.assertIn("-Gsplines=line", straight.args[0])
+        self.assertEqual(routed.kwargs["input"], straight.kwargs["input"])
+        self.assertEqual(routed.kwargs["timeout"] + straight.kwargs["timeout"], 60)
         self.assertFalse(list(self.output.iterdir()))
