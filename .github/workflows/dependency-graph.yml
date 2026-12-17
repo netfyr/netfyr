@@ -1,0 +1,112 @@
+name: PR dependency graph
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+cache-mode: none
+
+# Keep the next request on this PR waiting until the bot has posted the result.
+concurrency:
+  group: dependency-graph-pr-${{ github.event.issue.number }}
+  queue: max
+
+jobs:
+  request:
+    if: >-
+      github.event.issue.pull_request && github.event.issue.state == 'open' &&
+      github.event.comment.user.type == 'User' &&
+      contains(github.event.comment.body, '/dependency-graph')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      kind: ${{ steps.check.outputs.kind }}
+      package: ${{ steps.check.outputs.package }}
+      view: ${{ steps.check.outputs.view }}
+      sha: ${{ steps.check.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/dependency_graph/bot.py accept
+
+  generate:
+    needs: request
+    if: needs.request.outputs.kind == 'graph'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    concurrency:
+      group: dependency-graph-generation
+      queue: max
+    permissions:
+      contents: read
+    outputs:
+      checkout: ${{ steps.head.outcome }}
+      message: ${{ steps.graph.outputs.message }}
+      download: ${{ steps.graph.outputs.download }}
+      artifact-url: ${{ steps.upload.outputs.artifact-url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Only the disposable container runs code from this directory.
+      - id: head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.request.outputs.sha }}
+          path: source
+          persist-credentials: false
+      - name: Build the analyzer from the default branch
+        run: docker build -t dependency-graph scripts/dependency_graph
+      - name: Install the SVG renderer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y graphviz
+      - name: Install the inline render checker
+        if: needs.request.outputs.view != 'full'
+        # If Mermaid is unavailable the renderer falls back to SVG and JSON.
+        continue-on-error: true
+        run: |
+          npm install --prefix "$RUNNER_TEMP/mermaid" --ignore-scripts @mermaid-js/mermaid-cli@12.2.0
+          echo "$RUNNER_TEMP/mermaid/node_modules/.bin" >> "$GITHUB_PATH"
+      - id: graph
+        env:
+          PACKAGE: ${{ needs.request.outputs.package }}
+          VIEW: ${{ needs.request.outputs.view }}
+          PUPPETEER_EXECUTABLE_PATH: /usr/bin/google-chrome
+        run: python3 scripts/dependency_graph/generate.py
+      - id: upload
+        if: steps.graph.outputs.download == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dependency-graph-${{ github.event.comment.id }}-${{ github.run_attempt }}
+          path: download/
+          if-no-files-found: error
+          retention-days: 7
+
+  reply:
+    needs: [request, generate]
+    if: always() && needs.request.result == 'success' && needs.request.outputs.kind != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Reply on the original PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUEST: ${{ toJSON(needs.request.outputs) }}
+          GENERATION: ${{ toJSON(needs.generate) }}
+        run: python3 scripts/dependency_graph/bot.py reply
