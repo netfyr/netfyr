@@ -14,6 +14,54 @@ ahead of the published requirements. Use the merged text to assess the
 implementation. See [Contributing specifications](https://github.com/netfyr/specs/blob/main/CONTRIBUTING.md)
 and the [development guide](https://netfyr.io/development/).
 
+## Pull request dependency graphs
+
+Post `/dependency-graph <package> [modules|items|full]` by itself in a new
+comment on an open PR. The bot ignores edits and bot accounts. Merging
+never requires a graph.
+
+Building a graph can run code from the PR, including Cargo build scripts.
+Only someone with write access to this repository can start the build.
+If you opened the PR and lack write access, the bot explains how to get a
+graph. Ask someone with write access to review the PR head and post the
+command in a new comment. The same rules apply to forks.
+
+For example, `/dependency-graph netfyr-engine` shows which modules use each
+other. Each arrow points to the module or item being used.
+
+| View | What it shows |
+| --- | --- |
+| `modules` (default) | Dependencies between modules, including those in other crates. Repeated arrows appear once. |
+| `items` | Connected items grouped by module, with repeated dependencies combined. |
+| `full` | All nodes and edges, including isolated items, repeated edges and dashed ownership arrows. |
+
+The bot records the PR head when it authorizes the build and includes the
+commit ID in its reply. It analyzes that commit with the workspace's
+`Cargo.lock`, the library's default features and the `x86_64-unknown-linux-gnu`
+target. [cargo-modules](https://github.com/regexident/cargo-modules)
+tracks imports and types in fields and signatures. It omits calls inside
+function bodies.
+
+`modules` and `items` appear inline if they fit within 30 nodes, 50 edges
+and 8 KiB of Mermaid source and render within 20 seconds. For larger graphs,
+failed render checks and all `full` requests, the reply links to a download
+of `graph.svg` and `graph.json` and gives its expiry time (normally seven
+days after upload). Sign in to GitHub with read access to download it.
+
+Wait 10 minutes after the bot posts a build result, including a failure,
+before requesting another build on that PR. Commands posted during a build
+or the wait cannot start another build, even for a different package or view.
+The bot reminds PR authors to ask someone with write access at most once
+every 10 minutes. This reminder does not delay a build.
+
+One graph runs at a time across the repository. Up to 100 can wait.
+The job has 25 minutes including setup. Analysis has 8 minutes, 5 GiB of
+memory and 2 GiB of scratch space. Cargo and analyzer output are limited
+to 8 MiB per command.
+The graph limits are 8,000 nodes, 24,000 edges, 512 characters per label
+and 4 MiB of JSON. SVG rendering has 60 seconds, 1 GiB of address space
+and a 32 MiB output limit.
+
 ## Licensing contributions
 
 Contributions intentionally submitted for inclusion in this repository are
@@ -47,6 +95,17 @@ make hooks                     # install the git hooks (do this once)
 The [hook configuration](.pre-commit-config.yaml) runs `cargo fmt --check` on
 commits that touch Rust and Clippy before pushes that touch Rust. An existing
 hook of either type still runs as `<hook>.legacy`.
+
+`make test` uses Python 3.11 or newer for the graph bot's offline checks.
+To exercise the container and both renderers on Linux, install Docker,
+Graphviz, `prlimit` and Mermaid CLI with a working Chrome browser. From the
+repository root, run
+
+```sh
+cd scripts/dependency_graph
+docker build -t dependency-graph .
+python3 -B -m unittest
+```
 
 ## Code conventions
 
