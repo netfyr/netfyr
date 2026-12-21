@@ -11,18 +11,24 @@ from test-owned directories and does not use a netfyr frontend.
 Build explicitly, then copy the probe and this suite into a disposable VM:
 
 ```sh
-cargo build -p netfyr-backend-probe
+cargo build -p netfyr-backend-probe --features mtu-topology-bpf --locked
 python3 -m pytest tests/integration \
   --backend-probe=/absolute/path/to/backend-probe \
   --disposable-environment --junitxml=/absolute/path/to/results.xml
 ```
 
 Prerequisites: a virtual machine (`systemd-detect-virt --vm` must report one);
-Linux network namespaces, veth, bridge, dummy and VLAN kernel support; root
+Linux network namespaces, veth, bridge, dummy, VLAN and IPvlan kernel support; root
 with namespace and network administration capabilities; Python, pytest,
 iproute2 (`ip`), `sysctl`, `setpriv` and `systemd-detect-virt`. Missing
 prerequisites fail. Each case declares exactly one tier (`tier1` or `tier2`),
 and unexpected skips or empty collection fail the run.
+
+Cases marked `mtu_topology` also require the feature-enabled probe, guest
+kernel BTF, the initial PID namespace, and the privileges and kernel support to attach the MTU topology
+observer. The observer reads device relationships across network namespaces.
+A probe built without the feature can exercise the other cases using
+`-m 'not mtu_topology'`.
 
 The selected probe is resolved, copied once per session into a root-owned 0700
 temporary directory, and only that copy is executed. The resolved original
@@ -95,3 +101,74 @@ Worker disconnects are tested by controlled injection, not by killing a live
 worker in pytest. A request-level `OutcomeUnknown` after submission can leave
 no per-operation outcomes. Neither the empty outcome list nor the plan rows
 confirm any individual result. Query the current state before retrying.
+
+## Partial configuration updates
+
+Select the native runtime cases in `test_partial.py` with `-m engine -k partial`.
+The external profile cases also require `nmcli` with offline keyfile support.
+It uses NetworkManager to create and read back a profile for the test device
+with DNS settings, EAP-TLS settings and a PKCS#11 reference. The profile is
+read offline, so this case covers preservation of stored settings without
+requiring an active 802.1X session, DNS service or credential material.
+
+| `core/013-partial-configuration-updates` behavior | Independent case |
+|---|---|
+| An already satisfied MTU request is a no-op and preserves addresses for both omitted IPv4 and an empty IPv4 map | `partial_satisfied_mtu_preserves_addresses` |
+| An MTU change updates only the selected device, previews its IPv6 MTU effect, preserves IPv4 and IPv6 addresses and the owning profile, and is a no-op on repeat | `partial_changes_mtu_and_preserves_external_settings` |
+| One request previews and applies an MTU change and managed IPv4 replacement on the same device | `partial_changes_mtu_and_manages_ipv4_together` |
+| An IPv4 change preserves DNS settings, authentication settings and the credential reference in the owning profile | `partial_preserves_external_profile_settings` |
+| An ordinary apply after a one-shot IPv4 update reasserts the stored intent | `partial_address_contribution_does_not_persist` |
+| A query document still manages the explicit address list when the observed addresses change | `partial_query_document_keeps_explicit_addresses_managed` |
+| Empty address list clears addresses, preserves interfaces, and lists removals in preview | `partial_empty_addresses_clears_only_the_target` |
+| Preview shows the removal and replacement sequence for a same-prefix rebuild, and apply preserves other prefixes | `partial_rebuild_orders_one_prefix_and_preserves_another` with both settings of `promote_secondaries` |
+| A rebuild that would lose a retained address's prefix route metric, broadcast address, label, or address protocol fails before writing | `partial_rebuild_rejects_loss_of_retained_address_attributes` |
+| Preview reports generated route changes across a prefix change, an addition followed by a removal, and a rebuild that changes the preferred source | `partial_prefix_change_preserves_same_ip_local_route`, `partial_projects_addition_before_removing_previous_address`, `partial_rebuild_reports_connected_route_preferred_source_change` |
+| Removing the last IPv4 address rejects configured ARP neighbors and proxy entries. Removing an address with another still present preserves a configured neighbor | `partial_last_ipv4_clear_rejects_configured_neighbor_loss`, `partial_removing_one_address_preserves_permanent_neighbor` |
+| Removing the last IPv4 address can flush a kernel broadcast ARP entry, including one whose route was withdrawn earlier in the same request | `partial_last_address_clear_allows_kernel_broadcast_neighbor` |
+| A finite address lifetime previews scheduled route withdrawal and ARP cache flush. The request is rejected if expiry could remove configured state or if multiple expiries could change each other's effects | `partial_previews_scheduled_ipv4_expiry_and_cache_effects`, `partial_rejects_address_expiry_with_configured_dependents`, `partial_rejects_interacting_address_expiries_before_writing` |
+| Linux rejects an infinite valid lifetime with a finite preferred lifetime before writing. Adding a loopback-prefix address on veth verifies the scope Linux actually sets | `partial_rejects_finite_preferred_lifetime_on_permanent_ipv4_address`, `partial_adds_loopback_prefix_ipv4_with_global_scope_on_veth` |
+| Empty address contribution reports a retained CIDR and its source; the effective list removes an address installed by another writer | `partial_empty_addresses_retains_policy_address_and_removes_external_address` |
+| An unsupported IPv6 shutdown or VLAN MTU dependency prevents writes | `partial_mtu_rejects_unhandled_dependencies` |
+| MTU changes fail without the observer or when the kernel reports a dependent device in another namespace | `partial_rejects_changed_mtu_without_topology_observation`, `partial_rejects_mtu_that_could_affect_other_namespaces` |
+| An MTU change preserves a device-bound packet socket and its protocol binding | `partial_mtu_preserves_device_bound_packet_socket` |
+| Applying a saved MTU plan rechecks topology and leaves both devices unchanged if a foreign IPvlan was attached after preview | `saved_partial_mtu_plan_rechecks_new_foreign_ipvlan` |
+| A caller without `CAP_NET_ADMIN` can preview an MTU operation. The kernel rejects its write and preserves the link | `partial_mtu_requires_network_administration_privilege` |
+| An MTU request that would overwrite an independently configured IPv6 interface or route MTU fails before writing | `partial_preserves_independently_configured_ipv6_mtu` |
+| Other policy drift or indirect configured route loss prevents writes | `partial_rejects_unrelated_policy_drift`, `partial_address_removal_rejects_configured_route_loss` |
+| Apply reports a removal rejected during preflight and marks an independently valid addition as skipped | `partial_address_removal_rejects_configured_route_loss` |
+| Execution rejects an interface replaced after preview even when its index, name and MAC address match | `partial_previewed_removal_rejects_replacement_target` |
+| Saved plans reject a changed broadcast or route metric and revalidate an initially satisfied address clear before writing MTU | `saved_partial_removal_rejects_recreated_address_attributes`, `saved_partial_mtu_revalidates_initially_satisfied_address_clear` |
+| Changes that make an existing expiry destructive, and a new finite lifetime that would remove a pre-existing configured route, fail before writing | `partial_revalidates_existing_ipv4_expiry`, `partial_rejects_making_secondary_permanent_under_finite_primary`, `partial_expiry_preserves_preexisting_kernel_protocol_route` |
+| With carrier down, a same-prefix rebuild requiring multiple additions fails before removing any address. A same-prefix replacement with one addition can proceed when link-down routes remain usable | `partial_rejects_linkdown_rebuild_before_removal`, `partial_replaces_one_address_when_carrier_is_down` |
+| Preview models the connected and broadcast routes for a nonzero `0/8` subnet | `partial_zero_first_octet_projects_connected_and_broadcast_routes` |
+
+The regular fixture matrix uses veth devices. Physical NIC coverage requires a
+disposable fixture with a dedicated NIC. The external address case installs
+a finite-lifetime address using `ip` to exercise the kernel state independent
+of a live DHCP client. Linux can place VLAN and IPvlan devices in different
+namespaces from their lower interfaces. Lowering a VLAN's parent MTU or
+changing an IPvlan's parent MTU can change the child's MTU even when the
+child is missing from the parent's namespace inventory. Linux partial
+updates require a valid observation of a link with no upper or lower
+devices and the generic kernel MTU setter before writing its MTU. The backend
+also checks for device-bound kernel protocol handlers, PPPoE sessions in the
+worker namespace, and RXE or eRDMA support in the running kernel. It rechecks these
+dependencies and the affected MTUs during apply. These checks and the write
+are separate kernel operations. The backend requires existing IPv6 device
+configuration and rejects target MTUs below 1280 because Linux can flush
+IPv6 routes and neighbor entries during shutdown.
+
+The first increment defers the following modes and resources.
+
+- Controller membership requires the Linux bridge or OVS port contract.
+- IPv6 address management, routes and routing rules require owning schemas
+  and providers with independent readback. This increment only observes route
+  effects of supported MTU and IPv4 changes.
+- DNS, hostname, OVS and OVN mutations require their respective store or
+  service contracts. The offline profile checks preservation only.
+- VF reset requires driver-defined values and hardware readback.
+- Device lifecycle and per-interface OVS metadata are excluded from partial
+  updates. They belong to their own contracts.
+- The nmstate options and request description belong to the adapter. Durable
+  policy edits require a revisioned store. Remote changes and external-rule
+  deletion need checkpoints.

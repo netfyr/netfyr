@@ -10,7 +10,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use netfyr_state::Match;
-use netfyr_state::plan::{NamespaceId, Observation, OperationKind, StateDiff};
+use netfyr_state::plan::{InterfaceId, NamespaceId, Observation, OperationKind, StateDiff};
 
 pub use registry::BackendRegistry;
 pub use report::{
@@ -55,4 +55,40 @@ pub trait NetworkBackend: Send + Sync {
     /// Validate against projected state without writing. Request errors are
     /// reported even when there are no operations to validate.
     fn dry_run<'a>(&'a self, diff: &'a StateDiff) -> BackendFuture<'a, DryRunReport>;
+
+    /// Validate a one-shot update on one existing Ethernet or veth device.
+    /// Backends must opt into writes by checking resource-specific side effects.
+    fn dry_run_partial<'a>(
+        &'a self,
+        target: &'a InterfaceId,
+        diff: &'a StateDiff,
+    ) -> BackendFuture<'a, DryRunReport> {
+        Box::pin(async move {
+            match executor::validate_partial(self, target, diff).await {
+                Ok(()) => self.dry_run(diff).await,
+                Err(error) => {
+                    executor::preview_report(diff, executor::partial_request_failed(diff, error))
+                }
+            }
+        })
+    }
+
+    /// Apply a one-shot update after validating all its operations. Backends
+    /// must recheck dependencies before writing.
+    fn apply_partial<'a>(
+        &'a self,
+        target: &'a InterfaceId,
+        diff: &'a StateDiff,
+    ) -> BackendFuture<'a, ApplyReport> {
+        Box::pin(async move {
+            if let Err(error) = executor::validate_partial(self, target, diff).await {
+                return executor::partial_request_failed(diff, error);
+            }
+            let preview = self.dry_run(diff).await;
+            match executor::preflight_failure(preview) {
+                Some(report) => report,
+                None => self.apply(diff).await,
+            }
+        })
+    }
 }

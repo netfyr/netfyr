@@ -115,7 +115,7 @@ fn operation_text(index: usize, operation: &Operation) -> String {
 }
 
 pub fn render_json(plan: &ReconcilePlan) -> JsonValue {
-    json!({
+    let mut output = json!({
         "schema_version": 1,
         "changes": plan.diff().changes.iter().map(|change| json!({
             "interface": interface_json(&change.target),
@@ -134,7 +134,15 @@ pub fn render_json(plan: &ReconcilePlan) -> JsonValue {
             "address_group": operation.address_group.as_ref().map(|group| group.addresses.iter().map(|entry| address_text(&entry.address)).collect::<Vec<_>>()),
         })).collect::<Vec<_>>(),
         "diagnostics": plan.diagnostics.iter().map(diagnostic_json).collect::<Vec<_>>(),
-    })
+    });
+    if let Some(update) = plan.partial_update() {
+        output["partial_update"] = json!({
+            "name": update.name,
+            "interface": interface_json(&update.target),
+            "fields": update.fields.iter().map(|(key, value)| (key.clone(), value_json(value))).collect::<serde_json::Map<_, _>>(),
+        });
+    }
+    output
 }
 
 /// The arguments of one operation, keyed by name; omitted lifetimes are
@@ -208,6 +216,17 @@ fn diagnostic_json(diagnostic: &Diagnostic) -> JsonValue {
                 "selector": selector_json(&unmatched.selector),
             })
         }
+        Diagnostic::RetainedIpv4Address {
+            target,
+            ip,
+            prefix_len,
+            source,
+        } => json!({
+            "kind": "retained-ipv4-address",
+            "interface": interface_json(target),
+            "address": format!("{ip}/{prefix_len}"),
+            "source": source,
+        }),
     }
 }
 
@@ -265,5 +284,14 @@ pub fn diagnostic_text(diagnostic: &Diagnostic) -> String {
                 unmatched.policy, unmatched.selector
             )
         }
+        Diagnostic::RetainedIpv4Address {
+            target,
+            ip,
+            prefix_len,
+            source,
+        } => format!(
+            "{} retains {ip}/{prefix_len} in its desired IPv4 list from {source}",
+            target.name,
+        ),
     }
 }

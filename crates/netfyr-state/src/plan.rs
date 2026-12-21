@@ -105,6 +105,10 @@ pub struct AddressObservation {
     /// Linux `RT_SCOPE_*` value.
     pub scope: u8,
     pub peer: Option<Ipv4Addr>,
+    /// Explicit Linux broadcast address. Unspecified means no broadcast attribute.
+    pub broadcast: Ipv4Addr,
+    /// Metric for the address-generated prefix route. Zero is the default.
+    pub prefix_metric: u32,
 }
 
 impl AddressObservation {
@@ -219,6 +223,15 @@ pub struct FieldChange {
     pub source: Source,
 }
 
+/// Observations for explicitly requested fields, including fields that need no write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartialPreconditions {
+    pub target: InterfaceId,
+    pub mtu: Option<u32>,
+    /// Complete ordered IPv4 inventory across all prefix groups, if requested.
+    pub addresses: Option<AddressGroupPrecondition>,
+}
+
 /// Operations are executed in list order; no implicit reordering or additional
 /// removals can be inferred from the desired field values.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -226,6 +239,8 @@ pub struct StateDiff {
     pub changes: Vec<FieldChange>,
     pub operations: Vec<Operation>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Internal execution preconditions, including satisfied partial fields.
+    pub partial_preconditions: Option<PartialPreconditions>,
 }
 
 #[cfg(test)]
@@ -301,6 +316,8 @@ mod tests {
             flags: 0,
             scope: 0,
             peer: None,
+            broadcast: Ipv4Addr::UNSPECIFIED,
+            prefix_metric: 0,
         };
         assert_eq!(
             observed.kernel_group(),

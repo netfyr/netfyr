@@ -10,6 +10,9 @@ repository.workspace = true
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]
 
+[features]
+mtu-topology-bpf = ["dep:libbpf-rs"]
+
 [dependencies]
 netfyr-state = { path = "../netfyr-state", version = "0.1.0" }
 rtnetlink = "0.23"
@@ -21,3 +24,5 @@ tokio = { version = "1", features = ["rt", "sync", "time", "net", "macros"] }
 futures-util = "0.3"
 libc = "0.2"
 indexmap = "2"
+# libbpf-rs loads the kernel topology probe and handles BTF relocation.
+libbpf-rs = { version = "0.26.2", optional = true }

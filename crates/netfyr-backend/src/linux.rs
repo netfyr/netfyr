@@ -1,5 +1,11 @@
 // The worker enters its namespace before this transport opens sockets.
 
+mod ipv4_routes;
+mod mtu;
+mod topology;
+
+pub(crate) use ipv4_routes::{ExpectedIpv4Routes, Ipv4Check, Ipv4Precondition, Ipv4Projection};
+
 use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::fmt::Debug;
@@ -12,7 +18,7 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use futures_util::{FutureExt, Stream, StreamExt, TryStreamExt};
 use indexmap::IndexMap;
-use libc::{RTM_DELLINK, RTM_NEWADDR, RTM_NEWLINK};
+use libc::{RTM_DELLINK, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE};
 use netfyr_state::plan::{
     AddressObservation, DeviceObservation, Diagnostic, InterfaceId, Ipv4Address, NamespaceId,
     Observation, OperationKind,
@@ -28,6 +34,7 @@ use rtnetlink::packet_route::address::{AddressAttribute, AddressMessage, CacheIn
 use rtnetlink::packet_route::link::{
     InfoKind, LinkAttribute, LinkFlags, LinkHeader, LinkInfo, LinkLayerType, LinkMessage,
 };
+use rtnetlink::packet_route::route::RouteMessage;
 use rtnetlink::packet_route::{AddressFamily, RouteNetlinkMessage};
 use rtnetlink::proto::{ConnectionHandle, NetlinkCodec, NetlinkMessageCodec};
 use rtnetlink::sys::{AsyncSocket, SocketAddr, TokioSocket};
@@ -166,6 +173,9 @@ pub(crate) struct LinuxTransport {
     deletion_epoch: u64,
     invalidated: Option<&'static str>,
     address_messages: HashMap<(u32, Ipv4Addr, u8), AddressMessage>,
+    controlled_links: HashSet<u32>,
+    #[cfg(feature = "mtu-topology-bpf")]
+    mtu_topology: Option<topology::AdjacencyObserver>,
     initialization_diagnostics: Vec<Diagnostic>,
 }
 
@@ -237,6 +247,9 @@ impl LinuxTransport {
             deletion_epoch: 0,
             invalidated: None,
             address_messages: HashMap::new(),
+            controlled_links: HashSet::new(),
+            #[cfg(feature = "mtu-topology-bpf")]
+            mtu_topology: None,
             initialization_diagnostics,
         })
     }
@@ -354,6 +367,7 @@ impl LinuxTransport {
         };
         let socket = self.ioctl_socket.as_raw_fd();
         let mut devices = Vec::new();
+        let mut controlled_links = HashSet::new();
         let mut link_mode_targets = Vec::new();
         for packet in links {
             if packet.kind != RTM_NEWLINK {
@@ -364,6 +378,15 @@ impl LinuxTransport {
             }
             let parsed = parse_link(&packet.body)?;
             let index = parsed.message.header.index;
+            if parsed.malformed_attributes.contains(&libc::IFLA_MASTER)
+                || parsed
+                    .message
+                    .attributes
+                    .iter()
+                    .any(|attribute| matches!(attribute, LinkAttribute::Controller(_)))
+            {
+                controlled_links.insert(index);
+            }
             let legacy = while_named(socket, &parsed.name, index, || {
                 Ok(legacy_wireless(socket, &parsed.name))
             })
@@ -540,10 +563,48 @@ impl LinuxTransport {
             }
         }
         self.address_messages = address_messages;
+        self.controlled_links = controlled_links;
         Ok(Observation {
             devices,
             diagnostics,
         })
+    }
+
+    async fn route_inventory(
+        &mut self,
+        family: AddressFamily,
+        target: &InterfaceId,
+    ) -> Result<Vec<RouteMessage>, BackendError> {
+        let mut request = RouteMessage::default();
+        request.header.address_family = family;
+        let routes = self
+            .request(RouteNetlinkMessage::GetRoute(request), Exchange::Dump, 0)
+            .await?;
+        routes
+            .into_iter()
+            .map(|packet| {
+                if packet.kind != RTM_NEWROUTE {
+                    return Err(BackendError::new(
+                        BackendErrorKind::QueryFailed,
+                        "unexpected response in route inventory",
+                    ));
+                }
+                RouteMessage::parse(&packet.body).map_err(|error| {
+                    BackendError::new(
+                        BackendErrorKind::QueryFailed,
+                        format!(
+                            "{}: incomplete {family:?} route inventory: {error}",
+                            target.name
+                        ),
+                    )
+                })
+            })
+            .filter(|route| {
+                route
+                    .as_ref()
+                    .map_or(true, |route| route.header.address_family == family)
+            })
+            .collect()
     }
 
     pub(crate) async fn execute(
@@ -606,6 +667,13 @@ impl LinuxTransport {
         &mut self,
         target: &InterfaceId,
     ) -> Result<(), BackendError> {
+        self.observe_target_link(target).await.map(drop)
+    }
+
+    async fn observe_target_link(
+        &mut self,
+        target: &InterfaceId,
+    ) -> Result<ParsedLink, BackendError> {
         let stale = || {
             BackendError::new(
                 BackendErrorKind::StaleState,
@@ -621,8 +689,8 @@ impl LinuxTransport {
             .request(RouteNetlinkMessage::GetLink(message), Exchange::Read, 0)
             .await?;
         self.drain_notifications()?;
-        let name = match reply.as_slice() {
-            [packet] if packet.kind == RTM_NEWLINK => parse_link(&packet.body)?.name,
+        let link = match reply.as_slice() {
+            [packet] if packet.kind == RTM_NEWLINK => parse_link(&packet.body)?,
             _ => {
                 return Err(BackendError::new(
                     BackendErrorKind::QueryFailed,
@@ -630,10 +698,13 @@ impl LinuxTransport {
                 ));
             }
         };
-        if self.generations.get(&target.index) != Some(&target.generation) || name != target.name {
+        if self.generations.get(&target.index) != Some(&target.generation)
+            || link.name != target.name
+            || link.message.header.index != target.index
+        {
             return Err(stale());
         }
-        Ok(())
+        Ok(link)
     }
 
     async fn wireless_indices(&mut self) -> Result<HashSet<u32>, String> {
@@ -804,6 +875,7 @@ struct ParsedLink {
     name: String,
     kind_valid: bool,
     diagnostics: Vec<(String, String)>,
+    malformed_attributes: Vec<u16>,
 }
 
 fn parse_link(body: &[u8]) -> Result<ParsedLink, BackendError> {
@@ -817,6 +889,7 @@ fn parse_link(body: &[u8]) -> Result<ParsedLink, BackendError> {
     let mut message = LinkMessage::default();
     message.header = header;
     let mut diagnostics = Vec::new();
+    let mut malformed_attributes = Vec::new();
     let mut kind_valid = true;
     for nla in NlasIterator::new(attributes) {
         let nla = nla.map_err(|error| {
@@ -842,6 +915,7 @@ fn parse_link(body: &[u8]) -> Result<ParsedLink, BackendError> {
             }
             Ok(attribute) => message.attributes.push(attribute),
             Err(error) => {
+                malformed_attributes.push(nla.kind());
                 if nla.kind() == libc::IFLA_LINKINFO {
                     kind_valid = false;
                 }
@@ -873,6 +947,7 @@ fn parse_link(body: &[u8]) -> Result<ParsedLink, BackendError> {
         name,
         kind_valid,
         diagnostics,
+        malformed_attributes,
     })
 }
 
@@ -959,6 +1034,8 @@ fn parse_address(message: &AddressMessage) -> Result<AddressObservation, String>
     let mut address = None;
     let mut flags = u32::from(message.header.flags.bits());
     let mut cache = None;
+    let mut broadcast = Ipv4Addr::UNSPECIFIED;
+    let mut prefix_metric = 0;
     for attribute in &message.attributes {
         match attribute {
             AddressAttribute::Local(IpAddr::V4(ip)) => local = Some(*ip),
@@ -968,6 +1045,8 @@ fn parse_address(message: &AddressMessage) -> Result<AddressObservation, String>
             }
             AddressAttribute::Flags(value) => flags = value.bits(),
             AddressAttribute::CacheInfo(value) => cache = Some(value),
+            AddressAttribute::Broadcast(ip) => broadcast = *ip,
+            AddressAttribute::RoutePriority(metric) => prefix_metric = *metric,
             _ => {}
         }
     }
@@ -988,6 +1067,8 @@ fn parse_address(message: &AddressMessage) -> Result<AddressObservation, String>
         flags,
         scope: message.header.scope.into(),
         peer: address.filter(|address| *address != ip),
+        broadcast,
+        prefix_metric,
     })
 }
 
@@ -1306,6 +1387,7 @@ mod tests {
             name: "test0".into(),
             kind_valid: true,
             diagnostics: Vec::new(),
+            malformed_attributes: Vec::new(),
         }
     }
 

@@ -106,6 +106,8 @@ impl std::error::Error for BackendError {}
 pub enum SkipReason {
     AlreadySatisfied,
     ReadOnly,
+    /// Preflight rejected the request before this operation could execute.
+    PreflightFailed,
     /// The listed earlier operations failed or were themselves blocked.
     DependencyFailed {
         operations: Vec<usize>,
@@ -131,8 +133,8 @@ pub struct ApplyReport {
     pub skipped: Vec<SkippedOperation>,
     /// Observation issues and kernel side effects.
     pub diagnostics: Vec<Diagnostic>,
-    /// A failure to submit the request or receive its report, regardless of
-    /// the number of operations. An unknown outcome has no confirmed entries.
+    /// A failure of the request as a whole, independent of individual operation
+    /// outcomes. An unknown transport outcome has no confirmed entries.
     pub request_error: Option<BackendError>,
 }
 
@@ -168,7 +170,7 @@ pub struct DryRunReport {
     pub operations: Vec<PlannedOperation>,
     pub diagnostics: Vec<Diagnostic>,
     pub failed: Vec<FailedOperation>,
-    /// A failure to submit the validation request or receive its report.
+    /// A failure of the validation request as a whole.
     pub request_error: Option<BackendError>,
 }
 
@@ -191,5 +193,10 @@ fn no_failures<'a>(
     mut skips: impl Iterator<Item = Option<&'a SkipReason>>,
 ) -> bool {
     failed.is_empty()
-        && !skips.any(|skip| matches!(skip, Some(SkipReason::DependencyFailed { .. })))
+        && !skips.any(|skip| {
+            matches!(
+                skip,
+                Some(SkipReason::PreflightFailed | SkipReason::DependencyFailed { .. })
+            )
+        })
 }
