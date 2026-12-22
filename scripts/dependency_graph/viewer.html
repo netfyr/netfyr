@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-@@SCRIPT_HASH@@'; style-src 'unsafe-inline'; font-src data:; form-action 'none'">
+<title>Dependency graph</title>
+<style>
+  @@FONTS@@
+  :root {
+    color-scheme: light dark;
+    font: 16px/1.4 "netfyr sans", system-ui, sans-serif;
+    font-synthesis: none;
+    --bg: #f7f2ea;
+    --surface: #fffdfa;
+    --text: #211c19;
+    --border: #8b7a6b;
+    --accent: #af4d10;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #211c19; --surface: #2b2520; --text: #f7f2ea; --border: #ab9987; --accent: #ff9c52; }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    height: 100dvh;
+    margin: 0;
+    color: var(--text);
+    background: var(--bg);
+  }
+  #toolbar { display: grid; gap: .4rem; min-width: 0; padding: .65rem .8rem; }
+  .controls, .zoom { display: flex; flex-wrap: wrap; align-items: end; gap: .45rem; min-width: 0; }
+  form, label { min-width: 0; }
+  label { display: grid; gap: .15rem; font-size: .875rem; }
+  form { flex: 1 1 15rem; display: flex; align-items: end; gap: .35rem; }
+  form label { flex: 1; }
+  input:not([type="checkbox"]), select, button {
+    min-width: 0;
+    min-height: 2.25rem;
+    padding: .2rem .55rem;
+    font: inherit;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: .375rem;
+  }
+  button { cursor: pointer; }
+  summary { cursor: pointer; }
+  input:not([type="checkbox"]) { font-family: "netfyr mono", monospace; }
+  #path-filter { display: flex; align-items: center; min-height: 2.25rem; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #status { margin: 0; overflow-wrap: anywhere; font-size: .875rem; }
+  main, #minimap { grid-area: 2 / 1; }
+  main { overflow: auto; background: #fff; border-top: 1px solid var(--border); cursor: grab; }
+  main.dragging { cursor: grabbing; user-select: none; }
+  main:focus-visible { outline-offset: -3px; }
+  svg { display: block; width: 100%; height: auto; }
+  .node { cursor: pointer; }
+  .node polygon { pointer-events: all; }
+  .inspecting :is(.node, .edge, .cluster):not(.highlighted) { opacity: .14; }
+  .node.highlighted polygon { fill: #fff0e1; stroke: #af4d10; }
+  .node.highlighted text { fill: #211c19; }
+  .node.anchor polygon { stroke-width: 2.5; }
+  .edge.highlighted :is(path, polygon) { stroke: #af4d10; stroke-width: 2; }
+  .edge.highlighted polygon { fill: #af4d10; }
+  #minimap {
+    place-self: end;
+    z-index: 1;
+    margin: 1.5rem;
+    padding: .3rem .5rem;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: .5rem;
+    box-shadow: 0 2px 8px #211c1926;
+    font-size: .875rem;
+    user-select: none;
+  }
+  #map {
+    position: relative;
+    width: fit-content;
+    margin: .4rem auto .2rem;
+    cursor: crosshair;
+    touch-action: none;
+  }
+  #map canvas {
+    display: block;
+    min-width: min(6rem, 32vw);
+    max-width: min(12rem, 32vw);
+    max-height: min(9rem, var(--map-height));
+  }
+  #map:focus-visible { outline-offset: 4px; }
+  #map-frame {
+    position: absolute;
+    outline: 2px solid var(--accent);
+    box-shadow: 0 0 0 3px var(--surface);
+    background: #ff9c522b;
+    cursor: grab;
+  }
+  #map:active, #map:active #map-frame { cursor: grabbing; }
+</style>
+<header id="toolbar" hidden>
+  <div class="controls">
+    <label>Highlight
+      <select id="mode">
+        <option value="connections">Connections</option>
+        <option value="module">Module</option>
+        <option value="path">Path</option>
+      </select>
+    </label>
+    <form id="find">
+      <label><span id="start-label">Find node</span><input id="start" list="nodes" autocomplete="off"></label>
+      <button type="submit">Show</button>
+    </form>
+    <form id="destination" hidden>
+      <label>To node<input id="end" list="nodes" autocomplete="off"></label>
+      <button type="submit">Show</button>
+    </form>
+    <label id="path-filter" hidden><input id="dependencies-only" type="checkbox"> Dependencies only</label>
+    <datalist id="nodes"></datalist>
+    <div class="zoom" role="group" aria-label="Zoom">
+      <button id="zoom-out" type="button" aria-label="Zoom out">−</button>
+      <button id="zoom-in" type="button" aria-label="Zoom in">+</button>
+      <button id="fit" type="button">Fit width</button>
+      <button id="clear" type="button">Clear</button>
+    </div>
+  </div>
+  <p id="status" role="status">Search for a node or select it in the diagram.</p>
+</header>
+<main id="viewport" aria-label="Diagram" tabindex="0">@@SVG@@</main>
+<details id="minimap" open hidden>
+  <summary>Minimap</summary>
+  <div id="map" tabindex="0" role="group" aria-label="Pan diagram with arrow keys" aria-controls="viewport">
+    <canvas width="384" aria-hidden="true"></canvas>
+    <div id="map-frame"></div>
+  </div>
+</details>
+<script id="graph-data" type="application/json">@@DATA@@</script>
+<script id="font-license" type="text/plain">@@FONT_LICENSE@@</script>
+<script>@@SCRIPT@@</script>
+</html>
